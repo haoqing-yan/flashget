@@ -74,6 +74,19 @@ header p, .dialog-head p { color: #8791a4; margin: 0; font-size: 13px; }
 .icon-button:hover:not(:disabled) { color: #3972f6; background: #e8efff; }
 .icon-button:disabled { opacity: .4; cursor: default; }
 .task-actions { display: flex; gap: 7px; }
+.task-main, .task-list { min-width: 0; }
+.bt-limit { display: grid; gap: 7px; color: #b5c6e2; font-size: 11px; border-top: 1px solid #334361; margin-top: 12px; padding-top: 12px; }
+.bt-limit div { display: flex; gap: 6px; }
+.bt-limit input, .bt-limit button { border-radius: 6px; padding: 6px; color: #fff; border: 1px solid #435776; background: #223250; }
+.bt-limit input { width: 100%; min-width: 0; }
+.bt-limit button { white-space: nowrap; background: #3062cf; }
+.bt-limit button:disabled { background: #273754; color: #a6b7d1; cursor: default; }
+.bt-limit [role="alert"] { color: #ffc5bf; }
+.bt-detail { padding-top: 9px; color: #576880; font-size: 11px; line-height: 1.7; font-variant-numeric: tabular-nums; }
+.bt-detail summary { cursor: pointer; color: #365c9f; }
+.bt-detail div { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 5px; }
+.bt-detail p { margin: 2px 0 0; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { .progress i, .shutdown-toggle i, .shutdown-toggle i::after { transition: none; } }
 .delete-button:hover:not(:disabled) { color: #dc5353; background: #fceeee; }
 
 .backdrop { position: fixed; inset: 0; background: #0b122380; backdrop-filter: blur(3px); display: grid; place-items: center; padding: 24px; }

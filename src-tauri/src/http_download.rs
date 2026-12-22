@@ -30,7 +30,11 @@ const MERGE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const MAX_PART_RETRIES: usize = 3;
 
 #[tauri::command]
-pub(crate) async fn list_tasks(manager: State<'_, Manager>) -> Result<Vec<DownloadTask>, String> {
+pub(crate) async fn list_tasks(
+    app: AppHandle,
+    manager: State<'_, Manager>,
+) -> Result<Vec<DownloadTask>, String> {
+    crate::torrent::restore_if_present(&app, &manager).await?;
     let tasks = manager.tasks.read().await;
     let mut result: Vec<_> = tasks.values().map(|task| task.info.clone()).collect();
     result.sort_by(|a, b| b.id.cmp(&a.id));
@@ -98,6 +102,7 @@ pub(crate) async fn create_download(
         eta_seconds: None,
         peers_connected: 0,
         peers_seen: 0,
+        bt: None,
         status: "downloading".into(),
         error: None,
     };
@@ -117,7 +122,9 @@ pub(crate) async fn create_download(
 
 #[tauri::command]
 pub(crate) async fn pause_download(manager: State<'_, Manager>, id: String) -> Result<(), String> {
-    if let Some(handle) = manager.bt.read().await.get(&id).cloned() {
+    let _change = manager.bt_changes.lock().await;
+    let bt = manager.bt.read().await.get(&id).cloned();
+    if let Some(handle) = bt {
         let session = manager
             .bt_session
             .lock()
@@ -145,13 +152,18 @@ pub(crate) async fn resume_download(
     manager: State<'_, Manager>,
     id: String,
 ) -> Result<(), String> {
-    if let Some(handle) = manager.bt.read().await.get(&id).cloned() {
+    let _change = manager.bt_changes.lock().await;
+    let bt = manager.bt.read().await.get(&id).cloned();
+    if let Some(handle) = bt {
         let session = manager
             .bt_session
             .lock()
             .await
             .clone()
             .ok_or("BT 会话未启动")?;
+        if handle.stats().finished {
+            return Err("任务已经完成".into());
+        }
         session
             .unpause(&handle)
             .await
@@ -175,6 +187,7 @@ pub(crate) async fn resume_download(
 
 #[tauri::command]
 pub(crate) async fn delete_download(manager: State<'_, Manager>, id: String) -> Result<(), String> {
+    let _change = manager.bt_changes.lock().await;
     let bt_handle = { manager.bt.read().await.get(&id).cloned() };
     if let Some(handle) = bt_handle {
         let session = manager

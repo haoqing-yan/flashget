@@ -9,6 +9,9 @@ edition = "2021"
 name = "flashget_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[dev-dependencies]
+tempfile = "3"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -21,6 +24,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["fs", "io-util", "sync", "time", "macros"] }
 tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 reqwest = { version = "0.12", features = ["stream", "rustls-tls"], default-features = false }
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }

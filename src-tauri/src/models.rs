@@ -13,6 +13,7 @@ pub(crate) struct DownloadTask {
     pub(crate) eta_seconds: Option<u64>,
     pub(crate) peers_connected: usize,
     pub(crate) peers_seen: usize,
+    pub(crate) bt: Option<crate::bt_metrics::BtStats>,
     pub(crate) status: String,
     pub(crate) error: Option<String>,
 }

@@ -21,6 +21,8 @@ pub(crate) struct DownloadManager {
     pub(crate) tasks: RwLock<HashMap<String, ManagedTask>>,
     pub(crate) bt: RwLock<HashMap<String, Arc<ManagedTorrent>>>,
     pub(crate) bt_session: Mutex<Option<Arc<Session>>>,
+    pub(crate) bt_changes: Mutex<()>,
+    pub(crate) bt_upload_kib: Mutex<Option<u32>>,
     pub(crate) shutdown_when_done: AtomicBool,
     pub(crate) shutdown_scheduled: AtomicBool,
     pub(crate) shutdown_generation: AtomicU64,

@@ -6,7 +6,18 @@ export type TaskStatus =
   | "completed"
   | "failed";
 
+export interface BtStats {
+  infoHash: string;
+  restored: boolean;
+  joined: number;
+  left: number;
+  active: number;
+  uploadSpeed: number;
+  timeouts: [number, number] | null;
+}
+
 export interface DownloadTask {
+  bt: BtStats | null;
   id: string;
   url: string;
   fileName: string;
@@ -21,16 +32,7 @@ export interface DownloadTask {
   error?: string;
 }
 
-export interface ProgressPayload {
-  id: string;
-  downloaded: number;
-  total: number;
-  speed: number;
-  peersConnected: number;
-  peersSeen: number;
-  status: TaskStatus;
-  error?: string;
-}
+export type ProgressPayload = DownloadTask;
 
 export interface TorrentFile {
   path: string;

@@ -69,18 +69,50 @@ function App() {
   const [taskFilter, setTaskFilter] = useState<TaskFilter>("all");
   const [shutdownWhenDone, setShutdownWhenDone] = useState(false);
   const [shutdownNotice, setShutdownNotice] = useState("");
+  const [restoreError, setRestoreError] = useState("");
+  const [limit, setLimit] = useState<number | null>(null);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [limitError, setLimitError] = useState("");
+
+  async function saveUploadLimit(event: React.FormEvent) {
+    event.preventDefault();
+    const kib = Number(draft);
+    if (!draft.trim() || !Number.isInteger(kib) || (kib !== 0 && (kib < 16 || kib > 4194303))) {
+      setLimitError("请输入 16–4194303 的整数，或填 0 取消限速");
+      return;
+    }
+    setSaving(true);
+    try {
+      await invoke("set_bt_upload_limit", { kib });
+      setLimit(kib);
+      setLimitError("");
+    } catch (error) {
+      setLimitError(String(error));
+    } finally {
+      setSaving(false);
+    }
+  }
 
   useEffect(() => {
     if (!inTauri) return;
-    invoke<DownloadTask[]>("list_tasks").then(setTasks).catch(console.error);
+    let disposed = false;
+    invoke<number>("get_bt_upload_limit").then((value) => {
+      if (!disposed) { setLimit(value); setDraft(String(value)); }
+    }).catch((err) => { if (!disposed) setLimitError(String(err)); });
     invoke<boolean>("get_shutdown_when_done").then(setShutdownWhenDone).catch(console.error);
     const progressListener = listen<ProgressPayload>("download-progress", ({ payload }) => {
-      setTasks((current) =>
-        current.map((task) =>
-          task.id === payload.id ? { ...task, ...payload } : task
-        )
-      );
+      if (disposed) return;
+      setTasks((current) => {
+        if (current.some((task) => task.id === payload.id)) {
+          return current.map((task) => task.id === payload.id ? payload : task);
+        }
+        return payload.bt ? [payload, ...current.filter((t) => t.bt?.infoHash !== payload.bt?.infoHash)] : current;
+      });
     });
+    progressListener.then(() => invoke<DownloadTask[]>("list_tasks")).then((saved) => {
+      if (!disposed) setTasks((current) => [...current, ...saved.filter((t) => !current.some((c) => c.id === t.id))]);
+    }).catch((err) => { if (!disposed) setRestoreError(String(err)); });
     const shutdownListener = listen<number>("shutdown-scheduled", ({ payload }) => {
       setShutdownNotice(`所有任务已完成，将在 ${payload} 秒后关闭计算机。关闭下方开关可取消。`);
     });
@@ -88,6 +120,7 @@ function App() {
       setShutdownNotice(payload);
     });
     return () => {
+      disposed = true;
       progressListener.then((fn) => fn());
       shutdownListener.then((fn) => fn());
       shutdownErrorListener.then((fn) => fn());
@@ -100,6 +133,7 @@ function App() {
       active: active.length,
       completed: tasks.filter((task) => task.status === "completed").length,
       speed: active.reduce((sum, task) => sum + task.speed, 0),
+      upload: tasks.reduce((sum, task) => sum + (task.bt?.uploadSpeed ?? 0), 0),
     };
   }, [tasks]);
 
@@ -193,7 +227,8 @@ function App() {
         path,
         destination: torrentDestination
       });
-      setTasks((current) => [task, ...current.filter((item) => item.url !== path)]);
+      setTasks((current) => current.some((item) => item.id === task.id)
+        ? current : [task, ...current.filter((item) => item.bt?.infoHash !== task.bt?.infoHash)]);
     } catch (error) {
       alert(`种子解析失败：${String(error)}`);
     } finally {
@@ -240,7 +275,20 @@ function App() {
         <div className="sidebar-foot">
           <p>当前总速度</p>
           <strong>{formatBytes(stats.speed)}/s</strong>
-          <small>多连接并行下载已启用</small>
+          <form className="bt-limit" onSubmit={saveUploadLimit}>
+            <span>BT 上传　{formatBytes(stats.upload)}/s</span>
+            <label htmlFor="bt-cap">上传上限 · KiB/s</label>
+            <div>
+              <input id="bt-cap" type="number" min="0" step="1" max="4194303" value={draft}
+                disabled={!inTauri || saving || (limit === null && !limitError)}
+                onChange={(e) => setDraft(e.target.value)} required />
+              <button disabled={!inTauri || saving || (limit !== null && Number(draft) === limit)}>
+                {saving ? "保存中" : "应用"}
+              </button>
+            </div>
+            <span>{!inTauri ? "仅桌面端可用" : limit === null ? "尚未读取配置" : limit ? `当前 ${limit} KiB/s` : "当前不限速"} · 0 不限速</span>
+            {limitError && <span role="alert">{limitError}</span>}
+          </form>
           <button className={`shutdown-toggle ${shutdownWhenDone ? "enabled" : ""}`} onClick={toggleShutdownWhenDone}>
             <Power size={15} />
             <span>全部完成后关机</span>
@@ -262,6 +310,7 @@ function App() {
           </div>
         </header>
 
+        {restoreError && <p role="alert" className="shutdown-notice">恢复任务失败：{restoreError}</p>}
         {destination && (
           <div className="destination-bar">
             <FolderOpen size={15} />
@@ -298,19 +347,33 @@ function App() {
                     </div>
                     <div className="progress"><i style={{ width: `${progress}%` }} /></div>
                     <div className="task-meta">
-                      <span>{formatBytes(task.downloaded)} / {formatBytes(task.total)}</span>
+                      <span>{task.status === "checking" && "已扫描 "}{formatBytes(task.downloaded)} / {formatBytes(task.total)}</span>
                       <span>{progress.toFixed(1)}%</span>
-                      {task.peersSeen > 0 && <span>Peer {task.peersConnected} / 已发现 {task.peersSeen}</span>}
+                      {task.bt?.restored && <span>已恢复</span>}
                       {task.status === "downloading" && <span className="speed">{formatBytes(task.speed)}/s</span>}
                       {task.status === "downloading" && task.etaSeconds != null && (
                         <span className="eta">预计 {completionTime(task.etaSeconds)} 完成 · 剩余 {formatEta(task.etaSeconds)}</span>
                       )}
-                      {task.error && <span className="error">{task.error}</span>}
+                      {task.error && <span className="error" title={task.error}>{task.error}</span>}
                     </div>
+                    {task.bt && (
+                      <details className="bt-detail">
+                        <summary>Peer 诊断　在线 {task.peersConnected} · 传输中 {task.bt.active} · 上传 {formatBytes(task.bt.uploadSpeed)}/s</summary>
+                        <div>
+                          <span>已发现 {task.peersSeen}</span>
+                          <span>累计连上 {task.bt.joined}</span>
+                          <span>断开 {task.bt.left}</span>
+                          <span>建连超时 {task.bt.timeouts?.[0] ?? "不可用"}</span>
+                          <span>读写超时 {task.bt.timeouts?.[1] ?? "不可用"}</span>
+                        </div>
+                        <p>每秒采样，连入与断开为观察值。传输中指本次采样收到新数据的节点。</p>
+                        <p>{task.destination}</p>
+                      </details>
+                    )}
                   </div>
                   <div className="task-actions">
                     <button className="icon-button" title={active ? "暂停" : "继续"}
-                      disabled={task.status === "completed"}
+                      disabled={task.status === "completed" || task.status === "checking"}
                       onClick={() => control(task.id, active ? "pause" : "resume")}>
                       {active ? <Pause size={18} /> : task.status === "failed" ? <RotateCcw size={18} /> : <Play size={18} />}
                     </button>
