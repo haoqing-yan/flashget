@@ -1,6 +1,7 @@
 mod app_state;
 mod commands;
 mod engines;
+mod error;
 mod system;
 mod tasks;
 
@@ -15,7 +16,10 @@ use std::sync::Arc;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    crate::bt_metrics::init();
+    if let Err(error) = crate::bt_metrics::init() {
+        eprintln!("[flashget] {error}");
+    }
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "应用启动");
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())

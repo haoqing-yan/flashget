@@ -1,6 +1,7 @@
 use crate::{
     app_state::Manager,
     engines::bt,
+    error::AppResult,
     system::{cancel_pending_shutdown, schedule_shutdown_if_ready},
     tasks::{persistence, DownloadTask, HttpTaskRecord, TaskEngine, TaskStatus},
 };
@@ -32,10 +33,7 @@ pub(crate) async fn persist_http(manager: &Manager) {
 
 /// The single seam for task lifecycle. All protocol branching lives behind
 /// this interface; commands are thin adapters that only translate Tauri state.
-pub(crate) async fn list_tasks(
-    app: &AppHandle,
-    manager: &Manager,
-) -> Result<Vec<DownloadTask>, String> {
+pub(crate) async fn list_tasks(app: &AppHandle, manager: &Manager) -> AppResult<Vec<DownloadTask>> {
     bt::restore_if_present(app, manager).await?;
     restore_http_tasks_once(app, manager).await?;
     let tasks = manager.tasks.tasks.read().await;
@@ -44,7 +42,7 @@ pub(crate) async fn list_tasks(
     Ok(result)
 }
 
-async fn restore_http_tasks_once(app: &AppHandle, manager: &Manager) -> Result<(), String> {
+async fn restore_http_tasks_once(app: &AppHandle, manager: &Manager) -> AppResult<()> {
     let records = persistence::load_http_tasks().await?;
     for record in &records {
         let exists = {
@@ -58,7 +56,7 @@ async fn restore_http_tasks_once(app: &AppHandle, manager: &Manager) -> Result<(
     Ok(())
 }
 
-pub(crate) async fn pause_download(manager: &Manager, id: &str) -> Result<(), String> {
+pub(crate) async fn pause_download(manager: &Manager, id: &str) -> AppResult<()> {
     let _change = manager.bt.changes.lock().await;
     let engine = {
         let tasks = manager.tasks.tasks.read().await;
@@ -94,11 +92,7 @@ pub(crate) async fn pause_download(manager: &Manager, id: &str) -> Result<(), St
     Ok(())
 }
 
-pub(crate) async fn resume_download(
-    app: &AppHandle,
-    manager: &Manager,
-    id: &str,
-) -> Result<(), String> {
+pub(crate) async fn resume_download(app: &AppHandle, manager: &Manager, id: &str) -> AppResult<()> {
     let _change = manager.bt.changes.lock().await;
     let engine = {
         let tasks = manager.tasks.tasks.read().await;
@@ -149,7 +143,7 @@ pub(crate) async fn resume_download(
     Ok(())
 }
 
-pub(crate) async fn delete_download(manager: &Manager, id: &str) -> Result<(), String> {
+pub(crate) async fn delete_download(manager: &Manager, id: &str) -> AppResult<()> {
     let _change = manager.bt.changes.lock().await;
     let engine = {
         let tasks = manager.tasks.tasks.read().await;
@@ -209,7 +203,9 @@ pub(crate) async fn update_progress(
         })
     };
     if let Some(payload) = payload {
-        let _ = app.emit("download-progress", payload);
+        if let Err(error) = app.emit("download-progress", payload) {
+            tracing::debug!(task_id = %id, %error, "发送下载进度事件失败");
+        }
     }
     if status.is_terminal() {
         persist_http(manager).await;

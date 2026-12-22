@@ -1,16 +1,19 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FileArchive, FolderOpen, Plus, Power, X } from "lucide-react";
-import { downloadClient, inTauri } from "./api/downloadClient";
+import { downloadClient, inTauri, toErrorMessage } from "./api/downloadClient";
 import { AddTaskDialog } from "./components/AddTaskDialog";
 import { Sidebar } from "./components/Sidebar";
 import { TaskList } from "./components/TaskList";
+import { ToastStack } from "./components/ToastStack";
 import { useDownloads } from "./hooks/useDownloads";
+import { useToasts } from "./hooks/useToasts";
 import { ConflictDialog, type ConflictChoice } from "./components/ConflictDialog";
 import type { DownloadTask, TargetProbe } from "./types";
 
 function App() {
   const d = useDownloads();
+  const { toasts, showError, showInfo, dismiss } = useToasts();
   const [showDialog, setShowDialog] = useState(false);
   const [url, setUrl] = useState("");
   const [destination, setDestination] = useState("");
@@ -21,7 +24,7 @@ function App() {
 
   async function chooseDirectory(): Promise<string | null> {
     if (!inTauri) {
-      alert("请在 Tauri 桌面应用中选择下载目录。");
+      showInfo("请在 Tauri 桌面应用中选择下载目录。");
       return null;
     }
     const path = await open({ title: "选择下载目录", multiple: false, directory: true });
@@ -39,7 +42,7 @@ function App() {
     const input = url.trim();
     if (!input) return;
     if (!inTauri) {
-      alert("请在 Tauri 桌面应用中运行以创建真实下载任务。");
+      showInfo("请在 Tauri 桌面应用中运行以创建真实下载任务。");
       return;
     }
     try {
@@ -68,7 +71,7 @@ function App() {
       setUrl("");
       setShowDialog(false);
     } catch (error) {
-      alert(String(error));
+      showError(toErrorMessage(error));
     }
   }
 
@@ -85,13 +88,13 @@ function App() {
       setUrl("");
       setPendingUrl("");
     } catch (error) {
-      alert(String(error));
+      showError(toErrorMessage(error));
     }
   }
 
   async function chooseTorrent() {
     if (!inTauri) {
-      alert("请在 Tauri 桌面应用中选择种子文件。");
+      showInfo("请在 Tauri 桌面应用中选择种子文件。");
       return;
     }
     const path = await open({
@@ -118,7 +121,7 @@ function App() {
       setDestination(torrentDestination);
       await d.createBtTask(path, torrentDestination);
     } catch (error) {
-      alert(`种子解析失败：${String(error)}`);
+      showError(`种子解析失败：${toErrorMessage(error)}`);
     } finally {
       setParsingTorrent(false);
     }
@@ -130,7 +133,7 @@ function App() {
     try {
       await d.remove(task.id);
     } catch (error) {
-      alert(String(error));
+      showError(toErrorMessage(error));
     }
   }
 
@@ -138,7 +141,7 @@ function App() {
     try {
       await d.control(id, action);
     } catch (error) {
-      alert(String(error));
+      showError(toErrorMessage(error));
     }
   }
 
@@ -157,7 +160,7 @@ function App() {
         limitError={d.limitError}
         saveUploadLimit={d.saveUploadLimit}
         shutdownWhenDone={d.shutdownWhenDone}
-        toggleShutdown={() => d.toggleShutdown().catch((e) => alert(String(e)))}
+        toggleShutdown={() => d.toggleShutdown().catch((e) => showError(toErrorMessage(e)))}
       />
 
       <section className="content">
@@ -213,6 +216,7 @@ function App() {
       {conflict && (
         <ConflictDialog probe={conflict} onResolve={resolveConflict} />
       )}
+      <ToastStack toasts={toasts} onDismiss={dismiss} />
     </main>
   );
 }

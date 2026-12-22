@@ -1,3 +1,4 @@
+pub(crate) mod logging;
 pub(crate) mod session;
 pub(crate) mod shutdown;
 

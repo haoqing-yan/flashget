@@ -1,4 +1,7 @@
-use crate::system::config_dir;
+use crate::{
+    error::{AppError, AppResult},
+    system::config_dir,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::fs;
@@ -20,21 +23,21 @@ pub(crate) struct HttpTaskRecord {
     pub(crate) connections: usize,
 }
 
-fn records_path() -> Result<PathBuf, String> {
+fn records_path() -> AppResult<PathBuf> {
     Ok(config_dir()?.join("tasks.json"))
 }
 
-pub(crate) async fn load_http_tasks() -> Result<Vec<HttpTaskRecord>, String> {
+pub(crate) async fn load_http_tasks() -> AppResult<Vec<HttpTaskRecord>> {
     let path = records_path()?;
     let text = match fs::read_to_string(&path).await {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("读取任务记录失败：{err}")),
+        Err(err) => return Err(AppError::Config(format!("读取任务记录失败：{err}"))),
     };
-    serde_json::from_str(&text).map_err(|err| format!("任务记录格式无效：{err}"))
+    serde_json::from_str(&text).map_err(|err| AppError::caused("任务记录格式无效", err))
 }
 
-pub(crate) async fn save_http_tasks(records: &[HttpTaskRecord]) -> Result<(), String> {
+pub(crate) async fn save_http_tasks(records: &[HttpTaskRecord]) -> AppResult<()> {
     let dir = config_dir()?;
     fs::create_dir_all(&dir)
         .await
@@ -56,7 +59,7 @@ pub(crate) async fn save_http_tasks(records: &[HttpTaskRecord]) -> Result<(), St
 /// interrupts a download command.
 pub(crate) async fn save_http_tasks_quiet(records: &[HttpTaskRecord]) {
     if let Err(err) = save_http_tasks(records).await {
-        eprintln!("[flashget] 任务记录保存失败：{err}");
+        tracing::warn!(count = records.len(), %err, "任务记录保存失败");
     }
 }
 

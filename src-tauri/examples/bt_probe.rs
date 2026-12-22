@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&base).await?;
     let temp = tempfile::Builder::new().prefix("probe-").tempdir_in(base)?;
     let root = temp.path().to_path_buf();
-    bt_metrics::init();
+    let _ = bt_metrics::init();
     let mut options = bt_options(&root, limit).map_err(anyhow::Error::msg)?;
     options.enable_upnp_port_forwarding = false;
     if baseline {

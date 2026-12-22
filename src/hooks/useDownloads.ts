@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { downloadClient, inTauri } from "../api/downloadClient";
+import { downloadClient, inTauri, toErrorMessage } from "../api/downloadClient";
 import type { DownloadTask, ProgressPayload, TaskStatus, TorrentMetadata } from "../types";
 
 export type TaskFilter = "all" | "active" | "completed";
@@ -41,9 +41,9 @@ export function useDownloads() {
         setLimitDraft(String(value));
       }
     }).catch((error) => {
-      if (!disposed) setLimitError(String(error));
+      if (!disposed) setLimitError(toErrorMessage(error));
     });
-    downloadClient.getShutdownWhenDone().then(setShutdownWhenDone).catch(console.error);
+    downloadClient.getShutdownWhenDone().then(setShutdownWhenDone).catch((error) => console.warn(toErrorMessage(error)));
 
     let stopProgress: (() => void) | undefined;
     let stopShutdown: (() => void) | undefined;
@@ -64,7 +64,7 @@ export function useDownloads() {
         }
       });
     }).catch((error) => {
-      if (!disposed) setRestoreError(String(error));
+      if (!disposed) setRestoreError(toErrorMessage(error));
     });
 
     downloadClient.onShutdownScheduled((seconds) => {
@@ -169,7 +169,7 @@ export function useDownloads() {
       setLimit(kib);
       setLimitError("");
     } catch (error) {
-      setLimitError(String(error));
+      setLimitError(toErrorMessage(error));
     } finally {
       setSavingLimit(false);
     }

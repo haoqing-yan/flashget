@@ -1,6 +1,7 @@
 use crate::{
     app_state::Manager,
     bt_metrics::{upload_bps, BtStats, PeerMeter},
+    error::{AppError, AppResult},
     system::{bt_options, cancel_pending_shutdown, config_dir, TRACKER_REFRESH_INTERVAL},
     tasks::{
         lifecycle, DownloadTask, ManagedTask, TaskEngine, TaskStatus, TorrentFileInfo,
@@ -19,15 +20,17 @@ use tokio::fs;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub(crate) fn parse_torrent(path: String) -> Result<TorrentMetadata, String> {
+pub(crate) fn parse_torrent(path: String) -> AppResult<TorrentMetadata> {
     let source = PathBuf::from(&path);
     if source.extension().and_then(|extension| extension.to_str()) != Some("torrent") {
         return Err("请选择扩展名为 .torrent 的文件".into());
     }
     let torrent = Torrent::read_from_file(&source)
-        .map_err(|error| format!("无效或损坏的种子文件：{error}"))?;
+        .map_err(|error| AppError::caused("无效或损坏的种子文件", error))?;
     if torrent.length < 0 || torrent.piece_length <= 0 {
-        return Err("种子中包含无效的文件大小或分片大小".into());
+        return Err(AppError::Torrent(
+            "种子中包含无效的文件大小或分片大小".into(),
+        ));
     }
 
     let files = match &torrent.files {
@@ -35,7 +38,7 @@ pub(crate) fn parse_torrent(path: String) -> Result<TorrentMetadata, String> {
             .iter()
             .map(|file| {
                 if file.length < 0 {
-                    return Err("种子文件列表中包含无效大小".to_string());
+                    return Err(AppError::Torrent("种子文件列表中包含无效大小".into()));
                 }
                 Ok(TorrentFileInfo {
                     path: file.path.to_string_lossy().into_owned(),
@@ -75,7 +78,7 @@ pub(crate) async fn create_torrent_download(
     manager: &Manager,
     path: String,
     destination: Option<String>,
-) -> Result<DownloadTask, String> {
+) -> AppResult<DownloadTask> {
     let meta = parse_torrent(path.clone())?;
     let base_dir = destination
         .filter(|path| !path.trim().is_empty())
@@ -114,7 +117,7 @@ pub(crate) async fn create_torrent_download(
                     .await
                     .get(id)
                     .map(|task| task.info.clone())
-                    .ok_or_else(|| "种子任务状态不同步".to_owned());
+                    .ok_or_else(|| AppError::NotFound("种子任务状态不同步".into()));
             }
         }
     }
@@ -130,7 +133,7 @@ pub(crate) async fn create_torrent_download(
             }),
         )
         .await
-        .map_err(|error| format!("启动 BT 下载失败：{error}"))?
+        .map_err(|error| AppError::Torrent(format!("启动 BT 下载失败：{error}")))?
         .into_handle()
         .ok_or("无法创建 BT 下载会话")?;
 
@@ -152,9 +155,9 @@ pub(crate) async fn create_magnet_download(
     manager: &Manager,
     magnet: String,
     destination: Option<String>,
-) -> Result<DownloadTask, String> {
-    let parsed =
-        librqbit::Magnet::parse(&magnet).map_err(|error| format!("磁力链接无效：{error}"))?;
+) -> AppResult<DownloadTask> {
+    let parsed = librqbit::Magnet::parse(&magnet)
+        .map_err(|error| AppError::Torrent(format!("磁力链接无效：{error}")))?;
     let info_hash = parsed
         .as_id20()
         .ok_or("磁力链接缺少 info hash")?
@@ -183,7 +186,7 @@ pub(crate) async fn create_magnet_download(
             return tasks
                 .get(id)
                 .map(|task| task.info.clone())
-                .ok_or_else(|| "种子任务状态不同步".to_owned());
+                .ok_or_else(|| AppError::NotFound("种子任务状态不同步".into()));
         }
     }
 
@@ -291,6 +294,7 @@ async fn register_task(
             let stats = pause_background(&session, &handle, pause_on_restore)
                 .await
                 .unwrap_or_else(|err| {
+                    tracing::warn!(task_id = %id, %err, "停止 BT 后台传输失败");
                     pause_error = Some(format!("停止后台传输失败：{err}"));
                     handle.stats()
                 });
@@ -380,7 +384,7 @@ async fn register_task(
     task
 }
 
-async fn load_limit(manager: &Manager) -> Result<u32, String> {
+async fn load_limit(manager: &Manager) -> AppResult<u32> {
     let mut saved = manager.bt.upload_kib.lock().await;
     if let Some(limit) = *saved {
         return Ok(limit);
@@ -388,18 +392,18 @@ async fn load_limit(manager: &Manager) -> Result<u32, String> {
     let value = match fs::read_to_string(config_dir()?.join("upload-kib")).await {
         Ok(text) => text.trim().parse().map_err(|_| "上传限速配置无效")?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(err) => return Err(format!("读取上传限速失败：{err}")),
+        Err(err) => return Err(AppError::Config(format!("读取上传限速失败：{err}"))),
     };
     upload_bps(value)?;
     *saved = Some(value);
     Ok(value)
 }
 
-pub(crate) async fn get_bt_upload_limit(manager: &Manager) -> Result<u32, String> {
+pub(crate) async fn get_bt_upload_limit(manager: &Manager) -> AppResult<u32> {
     load_limit(manager).await
 }
 
-pub(crate) async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> Result<(), String> {
+pub(crate) async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> AppResult<()> {
     let bps = upload_bps(kib)?;
     let _change = manager.bt.changes.lock().await;
     let dir = config_dir()?;
@@ -418,7 +422,7 @@ pub(crate) async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> Result<(
     Ok(())
 }
 
-pub(crate) async fn restore_if_present(app: &AppHandle, manager: &Manager) -> Result<(), String> {
+pub(crate) async fn restore_if_present(app: &AppHandle, manager: &Manager) -> AppResult<()> {
     let _change = manager.bt.changes.lock().await;
     let dir = config_dir()?;
     if fs::try_exists(dir.join("session/session.json"))
@@ -434,7 +438,7 @@ async fn get_or_create_session(
     app: &AppHandle,
     manager: &Manager,
     target: PathBuf,
-) -> Result<std::sync::Arc<Session>, String> {
+) -> AppResult<std::sync::Arc<Session>> {
     let mut current = manager.bt.session.lock().await;
     if let Some(session) = current.as_ref() {
         return Ok(session.clone());

@@ -1,5 +1,6 @@
 use crate::{
     app_state::Manager,
+    error::{AppError, AppResult},
     system::cancel_pending_shutdown,
     tasks::{
         lifecycle, DownloadTask, HttpTaskRecord, ManagedTask, TargetProbe, TaskEngine, TaskStatus,
@@ -36,19 +37,25 @@ const MAX_PART_RETRIES: usize = 3;
 pub(crate) async fn probe_target(
     url: String,
     destination: Option<String>,
-) -> Result<TargetProbe, String> {
-    let parsed = Url::parse(&url).map_err(|_| "下载链接格式不正确")?;
+) -> AppResult<TargetProbe> {
+    let parsed =
+        Url::parse(&url).map_err(|_| AppError::InvalidInput("下载链接格式不正确".into()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("第一版仅支持 HTTP 和 HTTPS 链接".into());
+        return Err(AppError::InvalidInput(
+            "第一版仅支持 HTTP 和 HTTPS 链接".into(),
+        ));
     }
     let client = http_client()?;
     let response = client
         .head(parsed.clone())
         .send()
         .await
-        .map_err(friendly_error)?;
+        .map_err(|e| AppError::caused(friendly_error(&e), e))?;
     if !response.status().is_success() {
-        return Err(format!("服务器返回 {}", response.status()));
+        return Err(AppError::Network(format!(
+            "服务器返回 {}",
+            response.status()
+        )));
     }
     let file_name = response
         .headers()
@@ -108,19 +115,25 @@ pub(crate) async fn create_download(
     destination: Option<String>,
     connections: usize,
     file_name_override: Option<String>,
-) -> Result<DownloadTask, String> {
-    let parsed = Url::parse(&url).map_err(|_| "下载链接格式不正确")?;
+) -> AppResult<DownloadTask> {
+    let parsed =
+        Url::parse(&url).map_err(|_| AppError::InvalidInput("下载链接格式不正确".into()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("第一版仅支持 HTTP 和 HTTPS 链接".into());
+        return Err(AppError::InvalidInput(
+            "第一版仅支持 HTTP 和 HTTPS 链接".into(),
+        ));
     }
     let client = http_client()?;
     let response = client
         .head(parsed.clone())
         .send()
         .await
-        .map_err(friendly_error)?;
+        .map_err(|e| AppError::caused(friendly_error(&e), e))?;
     if !response.status().is_success() {
-        return Err(format!("服务器返回 {}", response.status()));
+        return Err(AppError::Network(format!(
+            "服务器返回 {}",
+            response.status()
+        )));
     }
     let total = response
         .headers()
@@ -244,18 +257,21 @@ pub(crate) fn spawn_download(
             if cancellation.is_cancelled() {
                 return;
             }
+            tracing::warn!(task_id = %id, %error, "HTTP 下载失败");
             let payload = {
                 let mut tasks = manager.tasks.tasks.write().await;
                 tasks.get_mut(&id).map(|task| {
                     task.info.status = TaskStatus::Failed;
                     task.info.speed = 0;
                     task.info.eta_seconds = None;
-                    task.info.error = Some(error);
+                    task.info.error = Some(error.to_string());
                     task.info.clone()
                 })
             };
             if let Some(payload) = payload {
-                let _ = app.emit("download-progress", payload);
+                if let Err(emit_error) = app.emit("download-progress", payload) {
+                    tracing::debug!(task_id = %id, %emit_error, "发送下载失败事件失败");
+                }
             }
         }
     });
@@ -266,7 +282,7 @@ async fn run_download(
     manager: &Manager,
     id: &str,
     cancellation: &CancellationToken,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let (url, target, total, connections) = {
         let tasks = manager.tasks.tasks.read().await;
         let task = tasks.get(id).ok_or("找不到下载任务")?;
@@ -339,7 +355,7 @@ async fn download_worker(
     next_segment: Arc<AtomicUsize>,
     cancellation: CancellationToken,
     downloaded_bytes: Arc<AtomicU64>,
-) -> Result<(), String> {
+) -> AppResult<()> {
     loop {
         if cancellation.is_cancelled() {
             return Ok(());
@@ -371,7 +387,7 @@ async fn download_part(
     end: u64,
     cancellation: CancellationToken,
     downloaded_bytes: Arc<AtomicU64>,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let mut last_error = None;
     for attempt in 0..=MAX_PART_RETRIES {
         match download_part_attempt(
@@ -406,7 +422,7 @@ async fn download_part_attempt(
     end: u64,
     cancellation: &CancellationToken,
     downloaded_bytes: &AtomicU64,
-) -> Result<(), String> {
+) -> AppResult<()> {
     let existing = fs::metadata(path).await.map(|meta| meta.len()).unwrap_or(0);
     let expected = end - start + 1;
     if existing >= expected {
@@ -417,7 +433,7 @@ async fn download_part_attempt(
         .header(RANGE, format!("bytes={}-{}", start + existing, end))
         .send()
         .await
-        .map_err(friendly_error)?;
+        .map_err(|e| AppError::caused(friendly_error(&e), e))?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err("服务器不支持多连接分片下载（Range）".into());
     }
@@ -448,7 +464,7 @@ async fn download_part_attempt(
                 file.flush()
                     .await
                     .map_err(|flush_error| format!("无法刷新下载数据：{flush_error}"))?;
-                return Err(friendly_error(error));
+                return Err(AppError::caused(friendly_error(&error), error));
             }
         };
         file.write_all(&chunk)
@@ -465,14 +481,14 @@ async fn download_part_attempt(
         .map(|metadata| metadata.len())
         .unwrap_or(0);
     if actual < expected {
-        return Err(format!(
+        return Err(AppError::Io(format!(
             "分片接收不完整：期望 {expected} 字节，实际 {actual} 字节"
-        ));
+        )));
     }
     Ok(())
 }
 
-async fn merge_parts(target: &Path, count: usize, total: u64) -> Result<(), String> {
+async fn merge_parts(target: &Path, count: usize, total: u64) -> AppResult<()> {
     let temp_target = target.with_extension("flashget");
     let output = File::create(&temp_target)
         .await
@@ -504,15 +520,18 @@ async fn merge_parts(target: &Path, count: usize, total: u64) -> Result<(), Stri
     output.flush().await.map_err(|error| error.to_string())?;
     drop(output);
     if written != total {
-        return Err(format!(
+        return Err(AppError::Io(format!(
             "文件合并校验失败：期望 {total} 字节，实际 {written} 字节"
-        ));
+        )));
     }
     fs::rename(&temp_target, target)
         .await
         .map_err(|error| error.to_string())?;
     for index in 0..count {
-        let _ = fs::remove_file(part_path(target, index)).await;
+        let part = part_path(target, index);
+        if let Err(error) = fs::remove_file(&part).await {
+            tracing::warn!(path = %part.display(), %error, "清理分片临时文件失败");
+        }
     }
     Ok(())
 }
@@ -528,7 +547,7 @@ async fn count_parts(target: &Path, count: usize) -> u64 {
     total
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
+fn http_client() -> AppResult<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("FlashGet/0.1")
         .redirect(reqwest::redirect::Policy::limited(10))
@@ -539,7 +558,7 @@ fn http_client() -> Result<reqwest::Client, String> {
         .http1_only()
         .pool_max_idle_per_host(MAX_HTTP_CONNECTIONS)
         .build()
-        .map_err(|error| error.to_string())
+        .map_err(|error| AppError::caused("无法初始化 HTTP 客户端", error))
 }
 
 fn effective_connections(total: u64, requested: usize) -> usize {
@@ -574,7 +593,7 @@ fn file_name_from_disposition(value: &str) -> Option<String> {
     })
 }
 
-fn friendly_error(error: reqwest::Error) -> String {
+fn friendly_error(error: &reqwest::Error) -> String {
     if error.is_timeout() {
         "连接服务器超时".into()
     } else if error.is_connect() {

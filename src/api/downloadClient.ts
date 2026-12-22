@@ -9,6 +9,21 @@ import type {
 
 export const inTauri = "__TAURI_INTERNALS__" in window;
 
+/**
+ * Tauri commands reject with a plain string from Rust's `Err(String)`, but a
+ * plugin or transport failure can surface an Error or a structured object.
+ * Normalize once here so every call site shows a readable message.
+ */
+export function toErrorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message || error.name;
+  if (error && typeof error === "object" && "message" in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string") return message;
+  }
+  return String(error);
+}
+
 export interface DownloadClient {
   listTasks(): Promise<DownloadTask[]>;
   createDownload(args: {

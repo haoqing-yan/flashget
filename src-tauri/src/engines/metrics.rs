@@ -5,16 +5,16 @@ use std::{
     num::NonZeroU32,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
+#[cfg(test)]
+use tracing::Subscriber;
 use tracing::{
     field::{Field, Visit},
     span::{Attributes, Id},
-    Event, Metadata, Span, Subscriber,
+    Event, Metadata, Span,
 };
-use tracing_subscriber::{
-    layer::{Context, SubscriberExt},
-    registry::LookupSpan,
-    Layer, Registry,
-};
+#[cfg(test)]
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{layer::Context, registry::LookupSpan, Layer, Registry};
 
 pub fn upload_bps(kib: u32) -> Result<Option<NonZeroU32>, String> {
     // The engine must be able to acquire one full 16 KiB block at once.
@@ -30,7 +30,7 @@ struct Timeouts {
     connect: AtomicU64,
     io: AtomicU64,
 }
-struct TimeoutLayer;
+pub(crate) struct TimeoutLayer;
 #[derive(Default)]
 struct Reason {
     connect: bool,
@@ -52,11 +52,10 @@ impl Visit for Reason {
 // librqbit 8.1.1 reports explicit deadline errors only through tracing. Keep
 // counters on the owning span so reused task IDs cannot inherit old events.
 impl Layer<Registry> for TimeoutLayer {
-    fn enabled(&self, m: &Metadata<'_>, _: Context<'_, Registry>) -> bool {
-        if m.is_span() {
-            return matches!(m.name(), "torrent" | "manage_peer" | "manage_incoming_peer");
-        }
-        m.target() == "librqbit::torrent_state::live" && *m.level() == tracing::Level::DEBUG
+    fn enabled(&self, _: &Metadata<'_>, _: Context<'_, Registry>) -> bool {
+        // Layer composition ANDs `enabled` results. Rejecting unrelated events
+        // here would also suppress every other layer, including file logging.
+        true
     }
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, Registry>) {
         if attrs.metadata().name() == "torrent" {
@@ -66,6 +65,11 @@ impl Layer<Registry> for TimeoutLayer {
         }
     }
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, Registry>) {
+        if event.metadata().target() != "librqbit::torrent_state::live"
+            || *event.metadata().level() != tracing::Level::DEBUG
+        {
+            return;
+        }
         let mut reason = Reason::default();
         event.record(&mut reason);
         if !(reason.connect || reason.io) {
@@ -81,11 +85,14 @@ impl Layer<Registry> for TimeoutLayer {
         }
     }
 }
+/// Public entry point kept for examples. Installs the process-wide subscriber.
+pub fn init() -> Result<(), String> {
+    crate::system::logging::init()
+}
+
+#[cfg(test)]
 fn subscriber() -> impl Subscriber + Send + Sync {
     Registry::default().with(TimeoutLayer)
-}
-pub fn init() {
-    let _ = tracing::subscriber::set_global_default(subscriber());
 }
 fn counts(span: &Span) -> Option<(u64, u64)> {
     span.with_subscriber(|(id, dispatch)| {
@@ -152,6 +159,32 @@ impl PeerMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct CaptureLayer(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+    impl<S> Layer<S> for CaptureLayer
+    where
+        S: tracing::Subscriber + for<'lookup> LookupSpan<'lookup>,
+    {
+        fn enabled(&self, _: &tracing::Metadata<'_>, _: Context<'_, S>) -> bool {
+            true
+        }
+
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            self.0.lock().unwrap().push(*event.metadata().level());
+        }
+    }
+
+    #[test]
+    fn timeout_layer_does_not_block_other_subscriber_layers() {
+        let capture = CaptureLayer::default();
+        let subscriber = Registry::default().with(TimeoutLayer).with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("应用启动");
+        });
+        assert_eq!(*capture.0.lock().unwrap(), vec![tracing::Level::INFO]);
+    }
 
     #[test]
     fn tracks_replacements_even_with_constant_live_count() {

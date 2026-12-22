@@ -37,3 +37,21 @@ discovery, persistence, and the upload quota.
 The user's instruction to turn off the machine once all Tasks reach a terminal
 successful state. It is a request that can be cancelled by any new Task
 activity.
+
+## AppError
+
+A failure with a category and an optional preserved cause. Internal layers
+speak in AppError so a bad URL, a disk fault, and a stalled torrent are
+distinguishable. At the command seam it flattens to a readable string for the
+front end while the structured form is recorded in the log.
+
+## ErrorKind
+
+The category of an AppError: input, not-found, config, io, network, torrent,
+shutdown, or other. It is the dimension logs group on when diagnosing a run.
+
+## Log seam
+
+The single process-wide subscriber that writes diagnostics to a bounded file
+under the config directory. A GUI build has no console, so this file is the
+only durable record of what the application did.

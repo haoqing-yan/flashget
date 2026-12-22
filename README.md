@@ -59,6 +59,12 @@ BitTorrent 的实际速度取决于可连接 Peer 数量、做种方上传速度
 
 打开左侧的“全部完成后关机”开关。所有任务都成功完成后，闪载会显示 30 秒提示并关闭计算机；在倒计时内关闭开关即可取消。存在失败或未完成任务时不会触发关机。
 
+## 日志与诊断
+
+应用会把运行日志记录到配置目录下的 `flashget.log`（Windows 为 `%APPDATA%\flashget`，macOS 为 `~/Library/Application Support/flashget`）。日志仅记录 INFO 及以上级别，超过 5 MB 时会在下次启动轮转为 `flashget.log.old`，不会无限增长。
+
+下载失败、任务记录保存失败、BT 会话异常、关机失败等都会带任务 ID 和错误分类写入日志。界面上的错误提示与日志内容一一对应；如果某个任务失败，可查看日志定位具体原因。
+
 ## 本地开发
 
 需要 Node.js、Rust，以及对应平台的 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/)。
@@ -88,9 +94,10 @@ cargo test
 
 ```text
 src/
-├── api/downloadClient.ts      # 所有 invoke/listen 的唯一落点
+├── api/downloadClient.ts      # 所有 invoke/listen 的唯一落点 + 错误归一化
 ├── hooks/useDownloads.ts      # 任务状态、事件订阅与控制逻辑
-├── components/                # Sidebar / TaskList / TaskRow / AddTaskDialog / ConflictDialog
+├── hooks/useToasts.ts         # 统一错误/提示呈现
+├── components/                # Sidebar / TaskList / TaskRow / AddTaskDialog / ConflictDialog / ToastStack
 ├── App.tsx                    # 界面组装层
 ├── format.ts                  # 字节/时间/状态格式化
 └── types.ts                   # 前后端共享类型契约
@@ -99,10 +106,11 @@ src-tauri/src/
 ├── lib.rs                     # Tauri 启动、插件与命令注册
 ├── main.rs                    # 桌面端入口
 ├── app_state.rs               # AppState = TaskStore + BtSession + Shutdown
+├── error.rs                   # AppError 分类错误与 source chain
 ├── commands/                  # 薄 adapter：Tauri 命令 → 领域逻辑
 ├── tasks/                     # Task 生命周期 seam、状态契约、模型、持久化
 ├── engines/                   # HTTP 分片下载、BT 会话与进度、指标
-└── system/                    # BT 会话配置、关机调度、共享配置目录
+└── system/                    # BT 会话配置、关机调度、日志、共享配置目录
 ```
 
 ## 当前限制
