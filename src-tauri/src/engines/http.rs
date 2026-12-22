@@ -1,7 +1,9 @@
 use crate::{
-    models::DownloadTask,
-    power::{cancel_pending_shutdown, schedule_shutdown_if_ready},
-    state::{ManagedTask, Manager},
+    app_state::Manager,
+    system::cancel_pending_shutdown,
+    tasks::{
+        lifecycle, DownloadTask, HttpTaskRecord, ManagedTask, TargetProbe, TaskEngine, TaskStatus,
+    },
 };
 use futures_util::StreamExt;
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, RANGE};
@@ -13,7 +15,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter};
 use tokio::{
     fs::{self, File, OpenOptions},
     io::{AsyncReadExt, AsyncWriteExt, BufWriter},
@@ -29,25 +31,83 @@ const HTTP_WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 const MERGE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const MAX_PART_RETRIES: usize = 3;
 
-#[tauri::command]
-pub(crate) async fn list_tasks(
-    app: AppHandle,
-    manager: State<'_, Manager>,
-) -> Result<Vec<DownloadTask>, String> {
-    crate::torrent::restore_if_present(&app, &manager).await?;
-    let tasks = manager.tasks.read().await;
-    let mut result: Vec<_> = tasks.values().map(|task| task.info.clone()).collect();
-    result.sort_by(|a, b| b.id.cmp(&a.id));
-    Ok(result)
+/// Resolve the target file name via HEAD and report whether it already exists.
+/// Used by the front end to ask before overwriting a user's file.
+pub(crate) async fn probe_target(
+    url: String,
+    destination: Option<String>,
+) -> Result<TargetProbe, String> {
+    let parsed = Url::parse(&url).map_err(|_| "下载链接格式不正确")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("第一版仅支持 HTTP 和 HTTPS 链接".into());
+    }
+    let client = http_client()?;
+    let response = client
+        .head(parsed.clone())
+        .send()
+        .await
+        .map_err(friendly_error)?;
+    if !response.status().is_success() {
+        return Err(format!("服务器返回 {}", response.status()));
+    }
+    let file_name = response
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(file_name_from_disposition)
+        .or_else(|| {
+            parsed
+                .path_segments()?
+                .next_back()
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "download.bin".into());
+    let target_dir = destination
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::download_dir)
+        .ok_or("无法确定系统下载目录，请手动填写保存目录")?;
+    let target = target_dir.join(&file_name);
+    let exists = fs::try_exists(&target).await.unwrap_or(false);
+    let suggested_name = if exists {
+        suggest_unique_name(&target_dir, &file_name)
+    } else {
+        file_name.clone()
+    };
+    Ok(TargetProbe {
+        file_name,
+        exists,
+        suggested_name,
+    })
 }
 
-#[tauri::command]
+fn suggest_unique_name(dir: &Path, file_name: &str) -> String {
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = path.extension().and_then(|s| s.to_str());
+    for i in 2..1000 {
+        let candidate = match ext {
+            Some(ext) => format!("{stem} ({i}).{ext}"),
+            None => format!("{stem} ({i})"),
+        };
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{stem} ({})", Uuid::new_v4().simple())
+}
+
 pub(crate) async fn create_download(
-    app: AppHandle,
-    manager: State<'_, Manager>,
+    app: &AppHandle,
+    manager: &Manager,
     url: String,
     destination: Option<String>,
     connections: usize,
+    file_name_override: Option<String>,
 ) -> Result<DownloadTask, String> {
     let parsed = Url::parse(&url).map_err(|_| "下载链接格式不正确")?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -68,11 +128,15 @@ pub(crate) async fn create_download(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    let file_name = response
-        .headers()
-        .get(CONTENT_DISPOSITION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(file_name_from_disposition)
+    let file_name = file_name_override
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            response
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(file_name_from_disposition)
+        })
         .or_else(|| {
             parsed
                 .path_segments()?
@@ -103,127 +167,87 @@ pub(crate) async fn create_download(
         peers_connected: 0,
         peers_seen: 0,
         bt: None,
-        status: "downloading".into(),
+        status: TaskStatus::Downloading,
         error: None,
     };
     let cancellation = CancellationToken::new();
-    manager.tasks.write().await.insert(
+    manager.tasks.tasks.write().await.insert(
         id.clone(),
         ManagedTask {
             info: task.clone(),
+            engine: TaskEngine::Http {
+                cancellation: cancellation.clone(),
+            },
             connections: effective_connections(total, connections),
-            cancellation: cancellation.clone(),
         },
     );
-    cancel_pending_shutdown(&manager);
-    spawn_download(app, manager.inner().clone(), id, cancellation);
+    cancel_pending_shutdown(manager);
+    lifecycle::persist_http(manager).await;
+    spawn_download(app, manager, &id, cancellation);
     Ok(task)
 }
 
-#[tauri::command]
-pub(crate) async fn pause_download(manager: State<'_, Manager>, id: String) -> Result<(), String> {
-    let _change = manager.bt_changes.lock().await;
-    let bt = manager.bt.read().await.get(&id).cloned();
-    if let Some(handle) = bt {
-        let session = manager
-            .bt_session
-            .lock()
-            .await
-            .clone()
-            .ok_or("BT 会话未启动")?;
-        session
-            .pause(&handle)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(());
-    }
-    let mut tasks = manager.tasks.write().await;
-    let task = tasks.get_mut(&id).ok_or("找不到下载任务")?;
-    task.cancellation.cancel();
-    task.info.status = "paused".into();
-    task.info.speed = 0;
-    task.info.eta_seconds = None;
-    Ok(())
-}
-
-#[tauri::command]
-pub(crate) async fn resume_download(
-    app: AppHandle,
-    manager: State<'_, Manager>,
-    id: String,
-) -> Result<(), String> {
-    let _change = manager.bt_changes.lock().await;
-    let bt = manager.bt.read().await.get(&id).cloned();
-    if let Some(handle) = bt {
-        let session = manager
-            .bt_session
-            .lock()
-            .await
-            .clone()
-            .ok_or("BT 会话未启动")?;
-        if handle.stats().finished {
-            return Err("任务已经完成".into());
-        }
-        session
-            .unpause(&handle)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(());
-    }
+/// Rebuild an HTTP task from its persisted record. Part-file lengths restore
+/// progress; only tasks that were still active resume transferring.
+pub(crate) async fn restore_task(app: &AppHandle, manager: &Manager, record: &HttpTaskRecord) {
+    let target = Path::new(&record.destination).join(&record.file_name);
+    let segments = segment_count(record.total, record.connections);
+    let downloaded = count_parts(&target, segments).await.min(record.total);
+    let resumed = record.status.is_active();
+    let status = if resumed {
+        TaskStatus::Downloading
+    } else {
+        record.status
+    };
+    let task = DownloadTask {
+        id: record.id.clone(),
+        url: record.url.clone(),
+        file_name: record.file_name.clone(),
+        destination: record.destination.clone(),
+        downloaded,
+        total: record.total,
+        speed: 0,
+        eta_seconds: None,
+        peers_connected: 0,
+        peers_seen: 0,
+        bt: None,
+        status,
+        error: None,
+    };
     let cancellation = CancellationToken::new();
-    {
-        let mut tasks = manager.tasks.write().await;
-        let task = tasks.get_mut(&id).ok_or("找不到下载任务")?;
-        if task.info.status == "completed" || task.info.status == "downloading" {
-            return Ok(());
-        }
-        task.info.status = "downloading".into();
-        task.info.error = None;
-        task.cancellation = cancellation.clone();
+    manager.tasks.tasks.write().await.insert(
+        record.id.clone(),
+        ManagedTask {
+            info: task,
+            engine: TaskEngine::Http {
+                cancellation: cancellation.clone(),
+            },
+            connections: record.connections,
+        },
+    );
+    if resumed {
+        spawn_download(app, manager, &record.id, cancellation);
     }
-    spawn_download(app, manager.inner().clone(), id, cancellation);
-    Ok(())
 }
 
-#[tauri::command]
-pub(crate) async fn delete_download(manager: State<'_, Manager>, id: String) -> Result<(), String> {
-    let _change = manager.bt_changes.lock().await;
-    let bt_handle = { manager.bt.read().await.get(&id).cloned() };
-    if let Some(handle) = bt_handle {
-        let session = manager
-            .bt_session
-            .lock()
-            .await
-            .clone()
-            .ok_or("BT 会话未启动")?;
-        session
-            .delete(handle.id().into(), false)
-            .await
-            .map_err(|error| format!("删除 BT 任务失败：{error}"))?;
-        manager.bt.write().await.remove(&id);
-    }
-
-    let task = manager
-        .tasks
-        .write()
-        .await
-        .remove(&id)
-        .ok_or("找不到下载任务")?;
-    task.cancellation.cancel();
-    cancel_pending_shutdown(&manager);
-    Ok(())
-}
-
-fn spawn_download(app: AppHandle, manager: Manager, id: String, cancellation: CancellationToken) {
+pub(crate) fn spawn_download(
+    app: &AppHandle,
+    manager: &Manager,
+    id: &str,
+    cancellation: CancellationToken,
+) {
+    let app = app.clone();
+    let manager = manager.clone();
+    let id = id.to_owned();
     tauri::async_runtime::spawn(async move {
         if let Err(error) = run_download(&app, &manager, &id, &cancellation).await {
             if cancellation.is_cancelled() {
                 return;
             }
             let payload = {
-                let mut tasks = manager.tasks.write().await;
+                let mut tasks = manager.tasks.tasks.write().await;
                 tasks.get_mut(&id).map(|task| {
-                    task.info.status = "failed".into();
+                    task.info.status = TaskStatus::Failed;
                     task.info.speed = 0;
                     task.info.eta_seconds = None;
                     task.info.error = Some(error);
@@ -244,7 +268,7 @@ async fn run_download(
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
     let (url, target, total, connections) = {
-        let tasks = manager.tasks.read().await;
+        let tasks = manager.tasks.tasks.read().await;
         let task = tasks.get(id).ok_or("找不到下载任务")?;
         (
             task.info.url.clone(),
@@ -289,7 +313,7 @@ async fn run_download(
                 let speed = ((downloaded.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
                 last_bytes = downloaded;
                 last_time = Instant::now();
-                update_progress(app, manager, id, downloaded, total, speed, "downloading").await;
+                lifecycle::update_progress(app, manager, id, downloaded, total, speed, TaskStatus::Downloading).await;
                 if handles.iter().all(|handle| handle.is_finished()) {
                     break;
                 }
@@ -300,7 +324,7 @@ async fn run_download(
         handle.await.map_err(|error| error.to_string())??;
     }
     merge_parts(&target, segments, total).await?;
-    update_progress(app, manager, id, total, total, 0, "completed").await;
+    lifecycle::update_progress(app, manager, id, total, total, 0, TaskStatus::Completed).await;
     Ok(())
 }
 
@@ -504,52 +528,6 @@ async fn count_parts(target: &Path, count: usize) -> u64 {
     total
 }
 
-pub(crate) async fn update_progress(
-    app: &AppHandle,
-    manager: &Manager,
-    id: &str,
-    downloaded: u64,
-    total: u64,
-    speed: u64,
-    status: &str,
-) {
-    let payload = {
-        let mut tasks = manager.tasks.write().await;
-        tasks.get_mut(id).map(|task| {
-            task.info.downloaded = downloaded;
-            task.info.total = total;
-            task.info.speed = speed;
-            task.info.status = status.into();
-            task.info.eta_seconds =
-                estimate_eta(task.info.eta_seconds, downloaded, total, speed, status);
-            task.info.clone()
-        })
-    };
-    if let Some(payload) = payload {
-        let _ = app.emit("download-progress", payload);
-    }
-    if status == "completed" {
-        schedule_shutdown_if_ready(app, manager).await;
-    }
-}
-
-fn estimate_eta(
-    previous: Option<u64>,
-    downloaded: u64,
-    total: u64,
-    speed: u64,
-    status: &str,
-) -> Option<u64> {
-    if status != "downloading" || speed == 0 || downloaded >= total {
-        return None;
-    }
-    let current = total.saturating_sub(downloaded).div_ceil(speed);
-    Some(match previous {
-        Some(previous) => ((previous as f64 * 0.7) + (current as f64 * 0.3)).round() as u64,
-        None => current,
-    })
-}
-
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("FlashGet/0.1")
@@ -608,17 +586,7 @@ fn friendly_error(error: reqwest::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_connections, estimate_eta, merge_parts, part_path, segment_count};
-
-    #[test]
-    fn calculates_and_smooths_eta() {
-        assert_eq!(estimate_eta(None, 500, 1_000, 100, "downloading"), Some(5));
-        assert_eq!(
-            estimate_eta(Some(10), 500, 1_000, 100, "downloading"),
-            Some(9)
-        );
-        assert_eq!(estimate_eta(Some(10), 500, 1_000, 0, "downloading"), None);
-    }
+    use super::{effective_connections, merge_parts, part_path, segment_count};
 
     #[test]
     fn adapts_connections_to_download_size() {

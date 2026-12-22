@@ -1,39 +1,24 @@
 use crate::{
+    app_state::Manager,
     bt_metrics::{upload_bps, BtStats, PeerMeter},
-    http_download::update_progress,
-    models::{DownloadTask, TorrentFileInfo, TorrentMetadata},
-    power::cancel_pending_shutdown,
-    state::{ManagedTask, Manager},
+    system::{bt_options, cancel_pending_shutdown, config_dir, TRACKER_REFRESH_INTERVAL},
+    tasks::{
+        lifecycle, DownloadTask, ManagedTask, TaskEngine, TaskStatus, TorrentFileInfo,
+        TorrentMetadata,
+    },
 };
 use lava_torrent::torrent::v1::Torrent;
 use librqbit::api::TorrentIdOrHash;
-use librqbit::{
-    dht::PersistentDhtConfig, AddTorrent, AddTorrentOptions, Api, PeerConnectionOptions, Session,
-    SessionOptions, SessionPersistenceConfig, TorrentStatsState,
-};
+use librqbit::{AddTorrent, AddTorrentOptions, Api, Session};
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, State};
+use tauri::AppHandle;
 use tokio::fs;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub const TRACKER_REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 60);
-const PUBLIC_TRACKERS: &[&str] = &[
-    "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.demonii.com:1337/announce",
-    "udp://tracker.publictracker.xyz:6969/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker.wildkat.net:6969/announce",
-    "udp://tracker.tryhackx.org:6969/announce",
-    "udp://tracker.qu.ax:6969/announce",
-    "udp://tracker.peerfect.org:6969/announce",
-];
-
-#[tauri::command]
 pub(crate) fn parse_torrent(path: String) -> Result<TorrentMetadata, String> {
     let source = PathBuf::from(&path);
     if source.extension().and_then(|extension| extension.to_str()) != Some("torrent") {
@@ -85,10 +70,9 @@ pub(crate) fn parse_torrent(path: String) -> Result<TorrentMetadata, String> {
     })
 }
 
-#[tauri::command]
 pub(crate) async fn create_torrent_download(
-    app: AppHandle,
-    manager: State<'_, Manager>,
+    app: &AppHandle,
+    manager: &Manager,
     path: String,
     destination: Option<String>,
 ) -> Result<DownloadTask, String> {
@@ -103,8 +87,8 @@ pub(crate) async fn create_torrent_download(
     fs::create_dir_all(&target)
         .await
         .map_err(|error| format!("无法创建种子下载文件夹：{error}"))?;
-    let _change = manager.bt_changes.lock().await;
-    let session = get_or_create_session(&app, &manager, target.clone()).await?;
+    let _change = manager.bt.changes.lock().await;
+    let session = get_or_create_session(app, manager, target.clone()).await?;
     let torrent_id = TorrentIdOrHash::try_from(meta.info_hash.as_str())
         .map_err(|error| format!("种子哈希无效：{error}"))?;
     if let Some(existing) = session.get(torrent_id) {
@@ -116,14 +100,15 @@ pub(crate) async fn create_torrent_download(
                 .delete(torrent_id, false)
                 .await
                 .map_err(|error| format!("切换种子下载目录失败：{error}"))?;
-            remove_torrent_from_manager(&manager, meta.info_hash.as_str()).await;
+            remove_torrent_from_manager(manager, meta.info_hash.as_str()).await;
         } else {
-            let tasks = manager.bt.read().await;
-            if let Some((id, _)) = tasks
-                .iter()
-                .find(|(_, h)| std::sync::Arc::ptr_eq(h, &existing))
-            {
+            let tasks = manager.tasks.tasks.read().await;
+            if let Some((id, _)) = tasks.iter().find(|(_, task)| match &task.engine {
+                TaskEngine::Bt { handle, .. } => std::sync::Arc::ptr_eq(handle, &existing),
+                TaskEngine::Http { .. } => false,
+            }) {
                 return manager
+                    .tasks
                     .tasks
                     .read()
                     .await
@@ -150,11 +135,79 @@ pub(crate) async fn create_torrent_download(
         .ok_or("无法创建 BT 下载会话")?;
 
     Ok(register_task(
-        &app,
-        &manager,
+        app,
+        manager,
         &session,
         handle,
         Some(path),
+        target.to_string_lossy().into_owned(),
+    )
+    .await)
+}
+
+/// Add a magnet link. librqbit resolves metadata from DHT/trackers before
+/// returning, so the handle has a name and total by the time we register it.
+pub(crate) async fn create_magnet_download(
+    app: &AppHandle,
+    manager: &Manager,
+    magnet: String,
+    destination: Option<String>,
+) -> Result<DownloadTask, String> {
+    let parsed =
+        librqbit::Magnet::parse(&magnet).map_err(|error| format!("磁力链接无效：{error}"))?;
+    let info_hash = parsed
+        .as_id20()
+        .ok_or("磁力链接缺少 info hash")?
+        .as_string();
+    let base_dir = destination
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::download_dir)
+        .ok_or("无法确定下载目录")?;
+    let folder_name = safe_folder_name(parsed.name.as_deref().unwrap_or(""), &info_hash);
+    let target = base_dir.join(folder_name);
+    fs::create_dir_all(&target)
+        .await
+        .map_err(|error| format!("无法创建种子下载文件夹：{error}"))?;
+
+    let _change = manager.bt.changes.lock().await;
+    let session = get_or_create_session(app, manager, target.clone()).await?;
+    let torrent_id = TorrentIdOrHash::try_from(info_hash.as_str())
+        .map_err(|error| format!("种子哈希无效：{error}"))?;
+    if let Some(existing) = session.get(torrent_id) {
+        let tasks = manager.tasks.tasks.read().await;
+        if let Some((id, _)) = tasks.iter().find(|(_, task)| match &task.engine {
+            TaskEngine::Bt { handle, .. } => std::sync::Arc::ptr_eq(handle, &existing),
+            TaskEngine::Http { .. } => false,
+        }) {
+            return tasks
+                .get(id)
+                .map(|task| task.info.clone())
+                .ok_or_else(|| "种子任务状态不同步".to_owned());
+        }
+    }
+
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_url(magnet.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(target.to_string_lossy().into_owned()),
+                force_tracker_interval: Some(TRACKER_REFRESH_INTERVAL),
+                ..Default::default()
+            }),
+        )
+        .await
+        .map_err(|error| format!("添加磁力链接失败：{error}"))?
+        .into_handle()
+        .ok_or("无法创建 BT 下载会话")?;
+
+    Ok(register_task(
+        app,
+        manager,
+        &session,
+        handle,
+        Some(magnet),
         target.to_string_lossy().into_owned(),
     )
     .await)
@@ -202,20 +255,28 @@ async fn register_task(
         peers_connected: 0,
         peers_seen: 0,
         bt: Some(meter.stats.clone()),
-        status: "checking".into(),
+        status: TaskStatus::Checking,
         error: None,
     };
     let cancellation = CancellationToken::new();
-    manager.tasks.write().await.insert(
+    manager.tasks.tasks.write().await.insert(
         id.clone(),
         ManagedTask {
             info: task.clone(),
+            engine: TaskEngine::Bt {
+                handle: handle.clone(),
+                cancellation: cancellation.clone(),
+            },
             connections: 0,
-            cancellation: cancellation.clone(),
         },
     );
     cancel_pending_shutdown(manager);
-    manager.bt.write().await.insert(id.clone(), handle.clone());
+    manager
+        .bt
+        .torrents
+        .write()
+        .await
+        .insert(id.clone(), handle.clone());
 
     let manager = manager.clone();
     let app = app.clone();
@@ -233,7 +294,9 @@ async fn register_task(
                     pause_error = Some(format!("停止后台传输失败：{err}"));
                     handle.stats()
                 });
-            if stats.live.is_none() && !matches!(stats.state, TorrentStatsState::Initializing) {
+            if stats.live.is_none()
+                && !matches!(stats.state, librqbit::TorrentStatsState::Initializing)
+            {
                 pause_on_restore = false;
             }
             let now = Instant::now();
@@ -261,7 +324,7 @@ async fn register_task(
                 0
             };
             smoothed_speed = smooth_speed(smoothed_speed, measured_speed.max(engine_speed));
-            let initializing = matches!(stats.state, TorrentStatsState::Initializing);
+            let initializing = matches!(stats.state, librqbit::TorrentStatsState::Initializing);
             let speed = if initializing { 0 } else { smoothed_speed };
             let (peers_connected, peers_seen) = stats
                 .live
@@ -276,7 +339,7 @@ async fn register_task(
                 next_sample = now + Duration::from_secs(1);
             }
             meter.stats.upload_speed = live.map_or(0, |l| (l.upload_speed.mbps * 1048576.0) as u64);
-            if let Some(task) = manager.tasks.write().await.get_mut(&id) {
+            if let Some(task) = manager.tasks.tasks.write().await.get_mut(&id) {
                 task.info.peers_connected = peers_connected;
                 task.info.peers_seen = peers_seen;
                 task.info.bt = Some(meter.stats.clone());
@@ -285,17 +348,17 @@ async fn register_task(
                 break;
             }
             let status = if stats.finished && stats.live.is_none() {
-                "completed"
+                TaskStatus::Completed
             } else if stats.error.is_some() {
-                "failed"
+                TaskStatus::Failed
             } else if initializing {
-                "checking"
+                TaskStatus::Checking
             } else if handle.is_paused() {
-                "paused"
+                TaskStatus::Paused
             } else {
-                "downloading"
+                TaskStatus::Downloading
             };
-            update_progress(
+            lifecycle::update_progress(
                 &app,
                 &manager,
                 &id,
@@ -305,7 +368,7 @@ async fn register_task(
                 status,
             )
             .await;
-            if status == "completed" {
+            if status == TaskStatus::Completed {
                 break;
             }
             tokio::select! {
@@ -317,14 +380,8 @@ async fn register_task(
     task
 }
 
-fn config_dir() -> Result<PathBuf, String> {
-    dirs::config_dir()
-        .map(|p| p.join("flashget"))
-        .ok_or_else(|| "无法确定应用配置目录".into())
-}
-
 async fn load_limit(manager: &Manager) -> Result<u32, String> {
-    let mut saved = manager.bt_upload_kib.lock().await;
+    let mut saved = manager.bt.upload_kib.lock().await;
     if let Some(limit) = *saved {
         return Ok(limit);
     }
@@ -338,18 +395,13 @@ async fn load_limit(manager: &Manager) -> Result<u32, String> {
     Ok(value)
 }
 
-#[tauri::command]
-pub(crate) async fn get_bt_upload_limit(manager: State<'_, Manager>) -> Result<u32, String> {
-    load_limit(&manager).await
+pub(crate) async fn get_bt_upload_limit(manager: &Manager) -> Result<u32, String> {
+    load_limit(manager).await
 }
 
-#[tauri::command]
-pub(crate) async fn set_bt_upload_limit(
-    manager: State<'_, Manager>,
-    kib: u32,
-) -> Result<(), String> {
+pub(crate) async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> Result<(), String> {
     let bps = upload_bps(kib)?;
-    let _change = manager.bt_changes.lock().await;
+    let _change = manager.bt.changes.lock().await;
     let dir = config_dir()?;
     fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
     let temp = dir.join(format!("upload-{}.tmp", Uuid::new_v4()));
@@ -359,15 +411,15 @@ pub(crate) async fn set_bt_upload_limit(
     fs::rename(temp, dir.join("upload-kib"))
         .await
         .map_err(|e| format!("保存上传限速失败：{e}"))?;
-    *manager.bt_upload_kib.lock().await = Some(kib);
-    if let Some(session) = manager.bt_session.lock().await.as_ref() {
+    *manager.bt.upload_kib.lock().await = Some(kib);
+    if let Some(session) = manager.bt.session.lock().await.as_ref() {
         session.ratelimits.set_upload_bps(bps);
     }
     Ok(())
 }
 
 pub(crate) async fn restore_if_present(app: &AppHandle, manager: &Manager) -> Result<(), String> {
-    let _change = manager.bt_changes.lock().await;
+    let _change = manager.bt.changes.lock().await;
     let dir = config_dir()?;
     if fs::try_exists(dir.join("session/session.json"))
         .await
@@ -383,7 +435,7 @@ async fn get_or_create_session(
     manager: &Manager,
     target: PathBuf,
 ) -> Result<std::sync::Arc<Session>, String> {
-    let mut current = manager.bt_session.lock().await;
+    let mut current = manager.bt.session.lock().await;
     if let Some(session) = current.as_ref() {
         return Ok(session.clone());
     }
@@ -404,43 +456,6 @@ async fn get_or_create_session(
     Ok(session)
 }
 
-pub fn bt_options(config_dir: &Path, kib: u32) -> Result<SessionOptions, String> {
-    Ok(SessionOptions {
-        ratelimits: librqbit::limits::LimitsConfig {
-            upload_bps: upload_bps(kib)?,
-            download_bps: None,
-        },
-        disable_dht_persistence: false,
-        dht_config: Some(PersistentDhtConfig {
-            dump_interval: Some(Duration::from_secs(5 * 60)),
-            config_filename: Some(config_dir.join("dht.json")),
-        }),
-        listen_port_range: Some(49152..49162),
-        enable_upnp_port_forwarding: true,
-        fastresume: true,
-        persistence: Some(SessionPersistenceConfig::Json {
-            folder: Some(config_dir.join("session")),
-        }),
-        defer_writes_up_to: Some(256),
-        concurrent_init_limit: Some(4),
-        peer_opts: Some(PeerConnectionOptions {
-            connect_timeout: Some(Duration::from_secs(8)),
-            read_write_timeout: Some(Duration::from_secs(30)),
-            // 8.1.1 only forwards connect and I/O timeouts to ordinary peers.
-            keep_alive_interval: None,
-        }),
-        trackers: public_trackers(),
-        ..Default::default()
-    })
-}
-
-fn public_trackers() -> HashSet<url::Url> {
-    PUBLIC_TRACKERS
-        .iter()
-        .filter_map(|tracker| url::Url::parse(tracker).ok())
-        .collect()
-}
-
 fn smooth_speed(previous: u64, current: u64) -> u64 {
     match (previous, current) {
         (0, current) => current,
@@ -451,7 +466,7 @@ fn smooth_speed(previous: u64, current: u64) -> u64 {
 
 async fn remove_torrent_from_manager(manager: &Manager, info_hash: &str) {
     let ids = {
-        let torrents = manager.bt.read().await;
+        let torrents = manager.bt.torrents.read().await;
         torrents
             .iter()
             .filter(|(_, handle)| handle.info_hash().as_string() == info_hash)
@@ -461,12 +476,12 @@ async fn remove_torrent_from_manager(manager: &Manager, info_hash: &str) {
     if ids.is_empty() {
         return;
     }
-    let mut torrents = manager.bt.write().await;
-    let mut tasks = manager.tasks.write().await;
+    let mut torrents = manager.bt.torrents.write().await;
+    let mut tasks = manager.tasks.tasks.write().await;
     for id in ids {
         torrents.remove(&id);
         if let Some(task) = tasks.remove(&id) {
-            task.cancellation.cancel();
+            task.engine.cancellation().cancel();
         }
     }
 }
@@ -516,7 +531,27 @@ fn safe_folder_name(name: &str, info_hash: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{public_trackers, safe_folder_name, smooth_speed, PUBLIC_TRACKERS};
+    use super::{safe_folder_name, smooth_speed};
+
+    #[test]
+    fn sanitizes_cross_platform_folder_names() {
+        assert_eq!(
+            safe_folder_name("movie: part/one?.mkv", "1234567890"),
+            "movie_ part_one_.mkv"
+        );
+    }
+
+    #[test]
+    fn falls_back_when_name_has_no_usable_characters() {
+        assert_eq!(safe_folder_name("... ", "1234567890"), "torrent-12345678");
+    }
+
+    #[test]
+    fn smooths_measured_download_speed() {
+        assert_eq!(smooth_speed(0, 10_000), 10_000);
+        assert_eq!(smooth_speed(10_000, 20_000), 13_500);
+        assert_eq!(smooth_speed(10_000, 0), 7_500);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restores_and_stops_background_transfers() -> anyhow::Result<()> {
@@ -526,7 +561,7 @@ mod tests {
         use std::time::Duration;
         let dir = tempfile::tempdir()?;
         let config = || {
-            let mut opts = super::bt_options(dir.path(), 512).unwrap();
+            let mut opts = crate::system::bt_options(dir.path(), 512).unwrap();
             opts.disable_dht = true;
             opts.enable_upnp_port_forwarding = false;
             opts.listen_port_range = None;
@@ -591,30 +626,5 @@ mod tests {
         assert!(full.is_paused() && full.stats().finished);
         session.stop().await;
         Ok(())
-    }
-
-    #[test]
-    fn sanitizes_cross_platform_folder_names() {
-        assert_eq!(
-            safe_folder_name("movie: part/one?.mkv", "1234567890"),
-            "movie_ part_one_.mkv"
-        );
-    }
-
-    #[test]
-    fn falls_back_when_name_has_no_usable_characters() {
-        assert_eq!(safe_folder_name("... ", "1234567890"), "torrent-12345678");
-    }
-
-    #[test]
-    fn smooths_measured_download_speed() {
-        assert_eq!(smooth_speed(0, 10_000), 10_000);
-        assert_eq!(smooth_speed(10_000, 20_000), 13_500);
-        assert_eq!(smooth_speed(10_000, 0), 7_500);
-    }
-
-    #[test]
-    fn parses_all_public_trackers() {
-        assert_eq!(public_trackers().len(), PUBLIC_TRACKERS.len());
     }
 }

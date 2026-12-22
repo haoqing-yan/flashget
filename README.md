@@ -7,8 +7,10 @@
 ## 主要功能
 
 - HTTP/HTTPS Range 分片下载，默认启用最多 32 个自适应并发连接，并通过动态小分片工作池减少慢连接拖尾
-- `.torrent` 文件解析与下载，支持 Tracker、公共 Tracker 补充、DHT、Peer 和 UPnP
+- `.torrent` 文件与磁力链接（`magnet:`）下载，支持 Tracker、公共 Tracker 补充、DHT、Peer 和 UPnP
 - 添加种子后确认保存目录，并自动创建种子名称文件夹
+- 任务列表重启后自动恢复：HTTP 任务按分片进度续传，BT 任务复用校验状态
+- 同名文件冲突时提示选择覆盖、重命名或取消，避免静默覆盖已有数据
 - 实时显示下载进度、实际速度、Peer 数量和预计完成时间
 - 暂停、继续、失败重试和断点续传
 - 点击“全部任务”“正在下载”“已完成”切换任务列表
@@ -47,6 +49,8 @@
 2. 闪载解析种子后会要求确认保存目录。
 3. 确认目录后立即开始校验和下载。
 
+也可以在“新建任务”里直接粘贴 `magnet:` 磁力链接，确认保存目录后开始下载。磁力链接需要从 DHT/Tracker 获取元数据，首次添加可能比本地种子文件稍慢。
+
 首次导入已有文件时必须进行完整分片校验以保证数据正确。校验结果会保存在应用配置目录中；再次启动或重新添加相同任务时将优先使用快速恢复记录。
 
 BitTorrent 的实际速度取决于可连接 Peer 数量、做种方上传速度、网络 NAT 状态和磁盘性能，宽带带宽本身不能保证达到满速。
@@ -84,25 +88,27 @@ cargo test
 
 ```text
 src/
-├── App.tsx           # 主界面、任务筛选和用户交互
-├── styles.css        # 应用界面样式
-└── types.ts          # 前端类型
+├── api/downloadClient.ts      # 所有 invoke/listen 的唯一落点
+├── hooks/useDownloads.ts      # 任务状态、事件订阅与控制逻辑
+├── components/                # Sidebar / TaskList / TaskRow / AddTaskDialog / ConflictDialog
+├── App.tsx                    # 界面组装层
+├── format.ts                  # 字节/时间/状态格式化
+└── types.ts                   # 前后端共享类型契约
 
 src-tauri/src/
-├── lib.rs            # Tauri 启动、插件与命令注册
-├── main.rs           # 桌面端入口
-├── models.rs         # 前后端共享数据模型
-├── state.rs          # 下载任务与 BT Session 运行状态
-├── http_download.rs  # HTTP 分片、断点续传与任务控制
-├── torrent.rs        # 种子解析、BT 会话与进度同步
-└── power.rs          # 下载完成后的系统关机调度
+├── lib.rs                     # Tauri 启动、插件与命令注册
+├── main.rs                    # 桌面端入口
+├── app_state.rs               # AppState = TaskStore + BtSession + Shutdown
+├── commands/                  # 薄 adapter：Tauri 命令 → 领域逻辑
+├── tasks/                     # Task 生命周期 seam、状态契约、模型、持久化
+├── engines/                   # HTTP 分片下载、BT 会话与进度、指标
+└── system/                    # BT 会话配置、关机调度、共享配置目录
 ```
 
 ## 当前限制
 
-- 暂不支持磁力链接
 - 暂不支持浏览器扩展接管下载
 - HTTP 下载暂不支持无 Range 服务器的单流降级
-- 应用任务列表暂未在重启后完整恢复；BT 分片校验状态已持久化
+- 多文件种子暂不支持选择性下载（会下载全部文件）
 
 请只下载和分享你有权使用的内容。

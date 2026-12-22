@@ -4,3 +4,5 @@ src-tauri/target
 releases/
 .DS_Store
 *.part.*
+.workbuddy/
+src-tauri/gen/schemas/

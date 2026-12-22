@@ -1,3 +1,4 @@
+use crate::{bt_metrics::BtStats, tasks::TaskStatus};
 use serde::Serialize;
 
 #[derive(Clone, Serialize)]
@@ -13,9 +14,17 @@ pub(crate) struct DownloadTask {
     pub(crate) eta_seconds: Option<u64>,
     pub(crate) peers_connected: usize,
     pub(crate) peers_seen: usize,
-    pub(crate) bt: Option<crate::bt_metrics::BtStats>,
-    pub(crate) status: String,
+    pub(crate) bt: Option<BtStats>,
+    pub(crate) status: TaskStatus,
     pub(crate) error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TargetProbe {
+    pub(crate) file_name: String,
+    pub(crate) exists: bool,
+    pub(crate) suggested_name: String,
 }
 
 #[derive(Serialize)]

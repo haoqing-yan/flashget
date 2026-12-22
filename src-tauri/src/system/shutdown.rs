@@ -1,64 +1,80 @@
-use crate::state::Manager;
-use std::{process::Command, sync::atomic::Ordering, time::Duration};
-use tauri::{AppHandle, Emitter, State};
+use crate::{app_state::Manager, tasks::TaskStatus};
+use std::{
+    process::Command,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter};
 
 const SHUTDOWN_DELAY_SECONDS: u64 = 30;
 
-#[tauri::command]
-pub(crate) fn get_shutdown_when_done(manager: State<'_, Manager>) -> bool {
-    manager.shutdown_when_done.load(Ordering::Relaxed)
+#[derive(Default)]
+pub(crate) struct Shutdown {
+    pub(crate) when_done: AtomicBool,
+    pub(crate) scheduled: AtomicBool,
+    pub(crate) generation: AtomicU64,
 }
 
-#[tauri::command]
-pub(crate) fn set_shutdown_when_done(manager: State<'_, Manager>, enabled: bool) {
-    manager.shutdown_when_done.store(enabled, Ordering::Relaxed);
-    manager.shutdown_generation.fetch_add(1, Ordering::Relaxed);
-    manager.shutdown_scheduled.store(false, Ordering::Relaxed);
+pub(crate) fn get_shutdown_when_done(manager: &Manager) -> bool {
+    manager.shutdown.when_done.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_shutdown_when_done(manager: &Manager, enabled: bool) {
+    manager.shutdown.when_done.store(enabled, Ordering::Relaxed);
+    manager.shutdown.generation.fetch_add(1, Ordering::Relaxed);
+    manager.shutdown.scheduled.store(false, Ordering::Relaxed);
 }
 
 pub(crate) fn cancel_pending_shutdown(manager: &Manager) {
-    manager.shutdown_generation.fetch_add(1, Ordering::Relaxed);
-    manager.shutdown_scheduled.store(false, Ordering::Relaxed);
+    manager.shutdown.generation.fetch_add(1, Ordering::Relaxed);
+    manager.shutdown.scheduled.store(false, Ordering::Relaxed);
 }
 
 pub(crate) async fn schedule_shutdown_if_ready(app: &AppHandle, manager: &Manager) {
-    if !manager.shutdown_when_done.load(Ordering::Relaxed) {
+    if !manager.shutdown.when_done.load(Ordering::Relaxed) {
         return;
     }
 
     let all_completed = {
-        let tasks = manager.tasks.read().await;
-        !tasks.is_empty() && tasks.values().all(|task| task.info.status == "completed")
+        let tasks = manager.tasks.tasks.read().await;
+        !tasks.is_empty()
+            && tasks
+                .values()
+                .all(|task| task.info.status == TaskStatus::Completed)
     };
     if !all_completed
         || manager
-            .shutdown_scheduled
+            .shutdown
+            .scheduled
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
     {
         return;
     }
 
-    let generation = manager.shutdown_generation.load(Ordering::Relaxed);
+    let generation = manager.shutdown.generation.load(Ordering::Relaxed);
     let app = app.clone();
     let manager = manager.clone();
     tauri::async_runtime::spawn(async move {
         let _ = app.emit("shutdown-scheduled", SHUTDOWN_DELAY_SECONDS);
         tokio::time::sleep(Duration::from_secs(SHUTDOWN_DELAY_SECONDS)).await;
 
-        let still_ready = manager.shutdown_when_done.load(Ordering::Relaxed)
-            && manager.shutdown_generation.load(Ordering::Relaxed) == generation
+        let still_ready = manager.shutdown.when_done.load(Ordering::Relaxed)
+            && manager.shutdown.generation.load(Ordering::Relaxed) == generation
             && {
-                let tasks = manager.tasks.read().await;
-                !tasks.is_empty() && tasks.values().all(|task| task.info.status == "completed")
+                let tasks = manager.tasks.tasks.read().await;
+                !tasks.is_empty()
+                    && tasks
+                        .values()
+                        .all(|task| task.info.status == TaskStatus::Completed)
             };
         if !still_ready {
-            manager.shutdown_scheduled.store(false, Ordering::Relaxed);
+            manager.shutdown.scheduled.store(false, Ordering::Relaxed);
             return;
         }
 
         if let Err(error) = request_system_shutdown() {
-            manager.shutdown_scheduled.store(false, Ordering::Relaxed);
+            manager.shutdown.scheduled.store(false, Ordering::Relaxed);
             let _ = app.emit("shutdown-error", error);
         }
     });

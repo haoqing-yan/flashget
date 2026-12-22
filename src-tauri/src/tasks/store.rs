@@ -1,0 +1,38 @@
+use crate::tasks::model::DownloadTask;
+use librqbit::ManagedTorrent;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+
+/// The protocol-specific slot behind a task. HTTP and BT differ only here;
+/// lifecycle operations dispatch on this enum in one place. Each variant
+/// carries its own cancellation token so delete can stop the progress loop.
+#[derive(Clone)]
+pub(crate) enum TaskEngine {
+    Http {
+        cancellation: CancellationToken,
+    },
+    Bt {
+        handle: Arc<ManagedTorrent>,
+        cancellation: CancellationToken,
+    },
+}
+
+impl TaskEngine {
+    pub(crate) fn cancellation(&self) -> &CancellationToken {
+        match self {
+            Self::Http { cancellation } | Self::Bt { cancellation, .. } => cancellation,
+        }
+    }
+}
+
+pub(crate) struct ManagedTask {
+    pub(crate) info: DownloadTask,
+    pub(crate) engine: TaskEngine,
+    pub(crate) connections: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct TaskStore {
+    pub(crate) tasks: RwLock<HashMap<String, ManagedTask>>,
+}

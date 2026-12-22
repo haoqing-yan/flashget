@@ -34,6 +34,12 @@ export interface DownloadTask {
 
 export type ProgressPayload = DownloadTask;
 
+export interface TargetProbe {
+  fileName: string;
+  exists: boolean;
+  suggestedName: string;
+}
+
 export interface TorrentFile {
   path: string;
   length: number;
