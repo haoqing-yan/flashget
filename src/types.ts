@@ -35,6 +35,7 @@ export interface DownloadTask {
 export type ProgressPayload = DownloadTask;
 
 export interface TargetProbe {
+  probeId: string;
   fileName: string;
   exists: boolean;
   suggestedName: string;

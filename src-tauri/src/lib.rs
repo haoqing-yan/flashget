@@ -24,6 +24,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(AppState::default()))
+        .setup(|app| {
+            system::warn_if_firewall_blocks_inbound(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::tasks::list_tasks,
             commands::torrent::get_bt_upload_limit,

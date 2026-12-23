@@ -1,7 +1,7 @@
 use crate::{
     app_state::Manager,
     engines::bt,
-    error::AppResult,
+    error::{AppError, AppResult},
     system::{cancel_pending_shutdown, schedule_shutdown_if_ready},
     tasks::{persistence, DownloadTask, HttpTaskRecord, TaskEngine, TaskStatus},
 };
@@ -10,6 +10,9 @@ use tauri::{AppHandle, Emitter};
 /// Snapshot every HTTP task into the persistent record set. Called after any
 /// lifecycle mutation so a restart rebuilds the same task list.
 pub(crate) async fn persist_http(manager: &Manager) {
+    // Serialize before taking the snapshot. Atomic rename alone cannot stop a
+    // slower, earlier snapshot from replacing the latest one.
+    let _save = manager.tasks.saving_http.lock().await;
     let records: Vec<HttpTaskRecord> = {
         let tasks = manager.tasks.tasks.read().await;
         tasks
@@ -33,7 +36,10 @@ pub(crate) async fn persist_http(manager: &Manager) {
 
 /// The single seam for task lifecycle. All protocol branching lives behind
 /// this interface; commands are thin adapters that only translate Tauri state.
-pub(crate) async fn list_tasks(app: &AppHandle, manager: &Manager) -> AppResult<Vec<DownloadTask>> {
+pub(crate) async fn list_tasks(
+    app: &AppHandle<impl tauri::Runtime>,
+    manager: &Manager,
+) -> AppResult<Vec<DownloadTask>> {
     bt::restore_if_present(app, manager).await?;
     restore_http_tasks_once(app, manager).await?;
     let tasks = manager.tasks.tasks.read().await;
@@ -42,7 +48,10 @@ pub(crate) async fn list_tasks(app: &AppHandle, manager: &Manager) -> AppResult<
     Ok(result)
 }
 
-async fn restore_http_tasks_once(app: &AppHandle, manager: &Manager) -> AppResult<()> {
+async fn restore_http_tasks_once(
+    app: &AppHandle<impl tauri::Runtime>,
+    manager: &Manager,
+) -> AppResult<()> {
     let records = persistence::load_http_tasks().await?;
     for record in &records {
         let exists = {
@@ -63,7 +72,7 @@ pub(crate) async fn pause_download(manager: &Manager, id: &str) -> AppResult<()>
         tasks.get(id).map(|task| task.engine.clone())
     };
     let Some(engine) = engine else {
-        return Err("找不到下载任务".into());
+        return Err(AppError::NotFound("找不到下载任务".into()));
     };
     match engine {
         TaskEngine::Bt { handle, .. } => {
@@ -92,14 +101,18 @@ pub(crate) async fn pause_download(manager: &Manager, id: &str) -> AppResult<()>
     Ok(())
 }
 
-pub(crate) async fn resume_download(app: &AppHandle, manager: &Manager, id: &str) -> AppResult<()> {
+pub(crate) async fn resume_download(
+    app: &AppHandle<impl tauri::Runtime>,
+    manager: &Manager,
+    id: &str,
+) -> AppResult<()> {
     let _change = manager.bt.changes.lock().await;
     let engine = {
         let tasks = manager.tasks.tasks.read().await;
         tasks.get(id).map(|task| task.engine.clone())
     };
     let Some(engine) = engine else {
-        return Err("找不到下载任务".into());
+        return Err(AppError::NotFound("找不到下载任务".into()));
     };
     match engine {
         TaskEngine::Bt { handle, .. } => {
@@ -150,7 +163,7 @@ pub(crate) async fn delete_download(manager: &Manager, id: &str) -> AppResult<()
         tasks.get(id).map(|task| task.engine.clone())
     };
     let Some(engine) = engine else {
-        return Err("找不到下载任务".into());
+        return Err(AppError::NotFound("找不到下载任务".into()));
     };
     if let TaskEngine::Bt { handle, .. } = engine {
         let session = manager
@@ -182,7 +195,7 @@ pub(crate) async fn delete_download(manager: &Manager, id: &str) -> AppResult<()
 }
 
 pub(crate) async fn update_progress(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     manager: &Manager,
     id: &str,
     downloaded: u64,
@@ -236,6 +249,32 @@ fn estimate_eta(
 mod tests {
     use super::estimate_eta;
     use crate::tasks::TaskStatus;
+
+    #[tokio::test]
+    async fn batch_persistence_never_replaces_new_tasks_with_an_older_snapshot(
+    ) -> anyhow::Result<()> {
+        use super::*;
+        let app = tauri::test::mock_app();
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        let (app, manager, dir) = (&app, &manager, &dir);
+        let add = |i: usize| async move {
+            let record = HttpTaskRecord {
+                id: i.to_string(),
+                url: "http://localhost/test".into(),
+                file_name: i.to_string(),
+                destination: dir.path().to_string_lossy().into_owned(),
+                total: 1,
+                status: TaskStatus::Completed,
+                connections: 1,
+            };
+            crate::engines::http::restore_task(app.handle(), manager, &record).await;
+            persist_http(manager).await;
+        };
+        futures_util::future::join_all((0..64).map(add)).await;
+        assert_eq!(persistence::load_http_tasks().await?.len(), 64);
+        Ok(())
+    }
 
     #[test]
     fn calculates_and_smooths_eta() {

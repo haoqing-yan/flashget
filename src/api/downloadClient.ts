@@ -27,8 +27,7 @@ export function toErrorMessage(error: unknown): string {
 export interface DownloadClient {
   listTasks(): Promise<DownloadTask[]>;
   createDownload(args: {
-    url: string;
-    destination: string | null;
+    probeId: string;
     connections: number;
     fileNameOverride: string | null;
   }): Promise<DownloadTask>;
@@ -52,6 +51,7 @@ export interface DownloadClient {
   onProgress(handler: (payload: ProgressPayload) => void): Promise<UnlistenFn>;
   onShutdownScheduled(handler: (seconds: number) => void): Promise<UnlistenFn>;
   onShutdownError(handler: (message: string) => void): Promise<UnlistenFn>;
+  onFirewallWarning(handler: (message: string) => void): Promise<UnlistenFn>;
 }
 
 export const downloadClient: DownloadClient = {
@@ -80,4 +80,6 @@ export const downloadClient: DownloadClient = {
     listen<number>("shutdown-scheduled", ({ payload }) => handler(payload)),
   onShutdownError: (handler) =>
     listen<string>("shutdown-error", ({ payload }) => handler(payload)),
+  onFirewallWarning: (handler) =>
+    listen<string>("firewall-warning", ({ payload }) => handler(payload)),
 };

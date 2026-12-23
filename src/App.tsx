@@ -1,15 +1,17 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FileArchive, FolderOpen, Plus, Power, X } from "lucide-react";
-import { downloadClient, inTauri, toErrorMessage } from "./api/downloadClient";
+import { inTauri, toErrorMessage } from "./api/downloadClient";
+import { splitLinks } from "./batch";
+import { useIntake } from "./hooks/useIntake";
 import { AddTaskDialog } from "./components/AddTaskDialog";
 import { Sidebar } from "./components/Sidebar";
 import { TaskList } from "./components/TaskList";
 import { ToastStack } from "./components/ToastStack";
 import { useDownloads } from "./hooks/useDownloads";
 import { useToasts } from "./hooks/useToasts";
-import { ConflictDialog, type ConflictChoice } from "./components/ConflictDialog";
-import type { DownloadTask, TargetProbe } from "./types";
+import { ConflictDialog } from "./components/ConflictDialog";
+import type { DownloadTask } from "./types";
 
 function App() {
   const d = useDownloads();
@@ -19,8 +21,7 @@ function App() {
   const [destination, setDestination] = useState("");
   const [connections, setConnections] = useState(32);
   const [parsingTorrent, setParsingTorrent] = useState(false);
-  const [conflict, setConflict] = useState<TargetProbe | null>(null);
-  const [pendingUrl, setPendingUrl] = useState("");
+  const intake = useIntake(d, showError);
 
   async function chooseDirectory(): Promise<string | null> {
     if (!inTauri) {
@@ -39,54 +40,23 @@ function App() {
 
   async function createTask(event: React.FormEvent) {
     event.preventDefault();
-    const input = url.trim();
-    if (!input) return;
+    const items = splitLinks(url);
+    if (!items.length) return;
     if (!inTauri) {
       showInfo("请在 Tauri 桌面应用中运行以创建真实下载任务。");
       return;
     }
     try {
-      if (input.startsWith("magnet:")) {
-        const selected = await open({
-          title: "选择磁力链接的保存目录",
-          multiple: false,
-          directory: true,
-          defaultPath: destination.trim() || undefined,
-        });
+      let target = destination.trim();
+      if (!target && items.some(item => item.kind === "magnet")) {
+        const selected = await chooseDirectory();
         if (!selected) return;
-        const target = Array.isArray(selected) ? selected[0] : selected;
-        if (!target) return;
+        target = selected;
         setDestination(target);
-        await d.createMagnetTask(input, target);
-      } else {
-        const probe = await downloadClient.probeTarget(input, destination.trim() || null);
-        if (probe.exists) {
-          setPendingUrl(input);
-          setConflict(probe);
-          setShowDialog(false);
-          return;
-        }
-        await d.createHttpTask(input, destination, connections);
       }
+      intake.submit(items, target, connections);
       setUrl("");
       setShowDialog(false);
-    } catch (error) {
-      showError(toErrorMessage(error));
-    }
-  }
-
-  async function resolveConflict(choice: ConflictChoice, name: string) {
-    setConflict(null);
-    if (choice === "cancel") return;
-    try {
-      await d.createHttpTask(
-        pendingUrl,
-        destination,
-        connections,
-        choice === "rename" ? name : null,
-      );
-      setUrl("");
-      setPendingUrl("");
     } catch (error) {
       showError(toErrorMessage(error));
     }
@@ -97,29 +67,24 @@ function App() {
       showInfo("请在 Tauri 桌面应用中选择种子文件。");
       return;
     }
-    const path = await open({
-      title: "选择种子文件",
-      multiple: false,
-      directory: false,
-      filters: [{ name: "BitTorrent 种子", extensions: ["torrent"] }],
-    });
-    if (!path) return;
     setParsingTorrent(true);
     try {
-      const metadata = await downloadClient.parseTorrent(path);
-      const selectedDirectory = await open({
-        title: `选择“${metadata.name}”的保存目录`,
+      const paths = await open({
+        title: "选择种子文件（可多选）",
+        multiple: true,
+        directory: false,
+        filters: [{ name: "BitTorrent 种子", extensions: ["torrent"] }],
+      });
+      if (!paths?.length) return;
+      const target = await open({
+        title: `选择 ${paths.length} 个种子的保存目录`,
         multiple: false,
         directory: true,
         defaultPath: destination.trim() || undefined,
       });
-      if (!selectedDirectory) return;
-      const torrentDestination = Array.isArray(selectedDirectory)
-        ? selectedDirectory[0]
-        : selectedDirectory;
-      if (!torrentDestination) return;
-      setDestination(torrentDestination);
-      await d.createBtTask(path, torrentDestination);
+      if (!target) return;
+      setDestination(target);
+      intake.submit(paths.map((source, i) => ({ source, line: i + 1, kind: "torrent" })), target, connections);
     } catch (error) {
       showError(`种子解析失败：${toErrorMessage(error)}`);
     } finally {
@@ -176,7 +141,30 @@ function App() {
           </div>
         </header>
 
+        {intake.pending.length > 0 && (
+          <section className="intake" aria-label="任务解析" aria-live="polite">
+            {intake.pending.map(job => (
+              <div className="intake-row" key={job.id}>
+                <span>#{job.id} · {job.kind === "torrent" ? job.source.split(/[\\/]/).pop() : `第 ${job.line} 行 · ${job.kind === "magnet" ? "磁力链接" : "普通链接"}`}</span>
+                {job.error ? (
+                  <>
+                    <small>{job.error}</small>
+                    <button onClick={() => intake.retry(job)}>重试</button>
+                    <button onClick={() => intake.remove(job.id)}>移除</button>
+                  </>
+                ) : intake.conflict?.job.id === job.id ? "等待确认" : "排队或解析中…"}
+              </div>
+            ))}
+          </section>
+        )}
         {d.restoreError && <p role="alert" className="shutdown-notice">恢复任务失败：{d.restoreError}</p>}
+        {d.firewallWarning && (
+          <div className="shutdown-notice" role="alert">
+            <Power size={16} />
+            <span>{d.firewallWarning}</span>
+            <button onClick={d.dismissFirewallWarning}><X size={15} /></button>
+          </div>
+        )}
         {destination && (
           <div className="destination-bar">
             <FolderOpen size={15} />
@@ -213,8 +201,8 @@ function App() {
           onClose={() => setShowDialog(false)}
         />
       )}
-      {conflict && (
-        <ConflictDialog probe={conflict} onResolve={resolveConflict} />
+      {intake.conflict && (
+        <ConflictDialog key={intake.conflict.probe.probeId} probe={intake.conflict.probe} onResolve={intake.resolve} />
       )}
       <ToastStack toasts={toasts} onDismiss={dismiss} />
     </main>

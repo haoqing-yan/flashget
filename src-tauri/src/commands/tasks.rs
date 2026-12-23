@@ -7,10 +7,11 @@ use tauri::{AppHandle, State};
 
 #[tauri::command]
 pub(crate) async fn probe_target(
+    manager: State<'_, Manager>,
     url: String,
     destination: Option<String>,
 ) -> Result<TargetProbe, String> {
-    http::probe_target(url, destination)
+    http::probe_target(&manager, url, destination)
         .await
         .map_err(|e| e.into_user_string("probe_target"))
 }
@@ -19,21 +20,13 @@ pub(crate) async fn probe_target(
 pub(crate) async fn create_download(
     app: AppHandle,
     manager: State<'_, Manager>,
-    url: String,
-    destination: Option<String>,
+    probe_id: String,
     connections: usize,
     file_name_override: Option<String>,
 ) -> Result<DownloadTask, String> {
-    http::create_download(
-        &app,
-        &manager,
-        url,
-        destination,
-        connections,
-        file_name_override,
-    )
-    .await
-    .map_err(|e| e.into_user_string("create_download"))
+    http::create_download(&app, &manager, probe_id, connections, file_name_override)
+        .await
+        .map_err(|e| e.into_user_string("create_download"))
 }
 
 #[tauri::command]

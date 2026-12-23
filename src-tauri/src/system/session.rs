@@ -11,15 +11,19 @@ use std::{
 use tokio::sync::{Mutex, RwLock};
 
 pub const TRACKER_REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 60);
+// Probed live via UDP tracker connect (BEP-15) on 2026-12-23. The dead
+// publictracker.xyz was removed; three live replacements were added.
 const PUBLIC_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.demonii.com:1337/announce",
-    "udp://tracker.publictracker.xyz:6969/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.wildkat.net:6969/announce",
     "udp://tracker.tryhackx.org:6969/announce",
     "udp://tracker.qu.ax:6969/announce",
     "udp://tracker.peerfect.org:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://tracker.gmi.gd:6969/announce",
 ];
 
 /// Owns the BT session and its serialized mutation lock. All session-level
@@ -30,7 +34,63 @@ pub(crate) struct BtSession {
     pub(crate) torrents: RwLock<HashMap<String, Arc<ManagedTorrent>>>,
     pub(crate) session: Mutex<Option<Arc<Session>>>,
     pub(crate) changes: Mutex<()>,
+    pub(crate) resolving: RwLock<()>,
+    pub(crate) discovery: DiscoveryQueue,
     pub(crate) upload_kib: Mutex<Option<u32>>,
+}
+
+// Register before waiting for a slot, so duplicates never occupy the queue.
+// A dropped future (including cancellation) must release both reservations.
+pub(crate) struct DiscoveryQueue {
+    hashes: std::sync::Mutex<HashSet<String>>,
+    slots: tokio::sync::Semaphore,
+}
+
+impl Default for DiscoveryQueue {
+    fn default() -> Self {
+        Self {
+            hashes: Default::default(),
+            slots: tokio::sync::Semaphore::new(4),
+        }
+    }
+}
+
+pub(crate) struct Reservation<'a>(&'a DiscoveryQueue, &'a str);
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0
+            .hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.1);
+    }
+}
+
+impl DiscoveryQueue {
+    pub(crate) async fn acquire<'a>(
+        &'a self,
+        hash: &'a str,
+    ) -> crate::error::AppResult<(Reservation<'a>, tokio::sync::SemaphorePermit<'a>)> {
+        use crate::error::AppError;
+        if !self
+            .hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash.to_owned())
+        {
+            return Err(AppError::InvalidInput(
+                "该磁力任务已在排队或解析中，请勿重复添加".into(),
+            ));
+        }
+        let reservation = Reservation(self, hash);
+        let slot = self
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| AppError::Torrent("解析队列已关闭".into()))?;
+        Ok((reservation, slot))
+    }
 }
 
 pub fn bt_options(config_dir: &Path, kib: u32) -> Result<SessionOptions, String> {

@@ -1,10 +1,11 @@
 {
   "name": "flashget",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --experimental-strip-types --test src/batch.test.mjs",
     "build": "tsc && vite build",
     "tauri": "tauri"
   },

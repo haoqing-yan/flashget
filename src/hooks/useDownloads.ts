@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { downloadClient, inTauri, toErrorMessage } from "../api/downloadClient";
-import type { DownloadTask, ProgressPayload, TaskStatus, TorrentMetadata } from "../types";
+import type { DownloadTask, ProgressPayload, TaskStatus } from "../types";
 
 export type TaskFilter = "all" | "active" | "completed";
 
@@ -15,9 +15,10 @@ function mergeTask(current: DownloadTask[], payload: ProgressPayload): DownloadT
   if (current.some((task) => task.id === payload.id)) {
     return current.map((task) => (task.id === payload.id ? payload : task));
   }
+  // A small transfer can finish before createDownload returns over IPC.
   return payload.bt
     ? [payload, ...current.filter((task) => task.bt?.infoHash !== payload.bt?.infoHash)]
-    : current;
+    : [payload, ...current];
 }
 
 export function useDownloads() {
@@ -26,6 +27,7 @@ export function useDownloads() {
   const [shutdownWhenDone, setShutdownWhenDone] = useState(false);
   const [shutdownNotice, setShutdownNotice] = useState("");
   const [restoreError, setRestoreError] = useState("");
+  const [firewallWarning, setFirewallWarning] = useState("");
   const [limit, setLimit] = useState<number | null>(null);
   const [limitDraft, setLimitDraft] = useState("");
   const [savingLimit, setSavingLimit] = useState(false);
@@ -48,6 +50,7 @@ export function useDownloads() {
     let stopProgress: (() => void) | undefined;
     let stopShutdown: (() => void) | undefined;
     let stopShutdownError: (() => void) | undefined;
+    let stopFirewall: (() => void) | undefined;
 
     downloadClient.onProgress((payload: ProgressPayload) => {
       if (disposed) return;
@@ -73,12 +76,16 @@ export function useDownloads() {
     downloadClient.onShutdownError((message) => {
       setShutdownNotice(message);
     }).then((stop) => { stopShutdownError = stop; });
+    downloadClient.onFirewallWarning((message) => {
+      setFirewallWarning(message);
+    }).then((stop) => { stopFirewall = stop; });
 
     return () => {
       disposed = true;
       stopProgress?.();
       stopShutdown?.();
       stopShutdownError?.();
+      stopFirewall?.();
     };
   }, []);
 
@@ -99,14 +106,13 @@ export function useDownloads() {
   }, [taskFilter, tasks]);
 
   const createHttpTask = useCallback(
-    async (url: string, destination: string, connections: number, fileNameOverride: string | null = null) => {
+    async (probeId: string, connections: number, fileNameOverride: string | null = null) => {
       const task = await downloadClient.createDownload({
-        url,
-        destination: destination.trim() || null,
+        probeId,
         connections,
         fileNameOverride,
       });
-      setTasks((current) => [task, ...current]);
+      setTasks((current) => current.some((item) => item.id === task.id) ? current : [task, ...current]);
       return task;
     },
     [],
@@ -114,14 +120,13 @@ export function useDownloads() {
 
   const createBtTask = useCallback(
     async (path: string, destination: string) => {
-      const metadata: TorrentMetadata = await downloadClient.parseTorrent(path);
       const task = await downloadClient.createTorrentDownload({ path, destination });
       setTasks((current) =>
         current.some((item) => item.id === task.id)
           ? current
           : [task, ...current.filter((item) => item.bt?.infoHash !== task.bt?.infoHash)],
       );
-      return { task, metadata };
+      return task;
     },
     [],
   );
@@ -191,6 +196,8 @@ export function useDownloads() {
     shutdownWhenDone,
     shutdownNotice,
     dismissShutdownNotice: () => setShutdownNotice(""),
+    firewallWarning,
+    dismissFirewallWarning: () => setFirewallWarning(""),
     restoreError,
     limit,
     limitDraft,

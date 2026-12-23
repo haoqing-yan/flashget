@@ -34,8 +34,13 @@ pub(crate) fn cancel_pending_shutdown(manager: &Manager) {
     manager.shutdown.scheduled.store(false, Ordering::Relaxed);
 }
 
-pub(crate) async fn schedule_shutdown_if_ready(app: &AppHandle, manager: &Manager) {
-    if !manager.shutdown.when_done.load(Ordering::Relaxed) {
+pub(crate) async fn schedule_shutdown_if_ready(
+    app: &AppHandle<impl tauri::Runtime>,
+    manager: &Manager,
+) {
+    if !manager.shutdown.when_done.load(Ordering::Relaxed)
+        || manager.bt.resolving.try_write().is_err()
+    {
         return;
     }
 
@@ -66,6 +71,7 @@ pub(crate) async fn schedule_shutdown_if_ready(app: &AppHandle, manager: &Manage
         tokio::time::sleep(Duration::from_secs(SHUTDOWN_DELAY_SECONDS)).await;
 
         let still_ready = manager.shutdown.when_done.load(Ordering::Relaxed)
+            && manager.bt.resolving.try_write().is_ok()
             && manager.shutdown.generation.load(Ordering::Relaxed) == generation
             && {
                 let tasks = manager.tasks.tasks.read().await;

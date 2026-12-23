@@ -22,6 +22,7 @@ pub(crate) struct DownloadTask {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TargetProbe {
+    pub(crate) probe_id: String,
     pub(crate) file_name: String,
     pub(crate) exists: bool,
     pub(crate) suggested_name: String,

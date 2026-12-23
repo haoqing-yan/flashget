@@ -52,10 +52,16 @@ impl Visit for Reason {
 // librqbit 8.1.1 reports explicit deadline errors only through tracing. Keep
 // counters on the owning span so reused task IDs cannot inherit old events.
 impl Layer<Registry> for TimeoutLayer {
-    fn enabled(&self, _: &Metadata<'_>, _: Context<'_, Registry>) -> bool {
-        // Layer composition ANDs `enabled` results. Rejecting unrelated events
-        // here would also suppress every other layer, including file logging.
-        true
+    fn enabled(&self, meta: &Metadata<'_>, _: Context<'_, Registry>) -> bool {
+        // Global gate: keep file logging, the torrent span chain and timeout events.
+        *meta.level() <= tracing::Level::INFO
+            || (meta.is_span()
+                && matches!(
+                    meta.name(),
+                    "torrent" | "manage_peer" | "manage_incoming_peer"
+                ))
+            || (*meta.level() == tracing::Level::DEBUG
+                && meta.target() == "librqbit::torrent_state::live")
     }
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, Registry>) {
         if attrs.metadata().name() == "torrent" {
@@ -184,6 +190,31 @@ mod tests {
             tracing::info!("应用启动");
         });
         assert_eq!(*capture.0.lock().unwrap(), vec![tracing::Level::INFO]);
+    }
+
+    #[test]
+    fn perf_skips_unrelated_per_block_tracing() {
+        let file = tracing_subscriber::fmt::layer()
+            .with_writer(std::io::sink)
+            .with_filter(tracing_subscriber::filter::LevelFilter::INFO);
+        tracing::subscriber::with_default(
+            Registry::default().with(TimeoutLayer).with(file),
+            || {
+                let started = std::time::Instant::now();
+                for block in 0..100_000 {
+                    tracing::trace!(target: "librqbit::torrent_state::live", block, "received block");
+                }
+                eprintln!("100k trace events: {:?}", started.elapsed());
+                assert!(
+                    !tracing::enabled!(target: "librqbit::torrent_state::live", tracing::Level::TRACE)
+                );
+                assert!(!tracing::enabled!(target: "hyper::proto", tracing::Level::DEBUG));
+                assert!(
+                    tracing::enabled!(target: "librqbit::torrent_state::live", tracing::Level::DEBUG)
+                );
+                assert!(tracing::enabled!(tracing::Level::INFO));
+            },
+        );
     }
 
     #[test]

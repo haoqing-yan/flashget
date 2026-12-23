@@ -2,8 +2,10 @@ use crate::{app_state::Manager, engines::bt, tasks::TorrentMetadata};
 use tauri::State;
 
 #[tauri::command]
-pub(crate) fn parse_torrent(path: String) -> Result<TorrentMetadata, String> {
-    bt::parse_torrent(path).map_err(|e| e.into_user_string("parse_torrent"))
+pub(crate) async fn parse_torrent(path: String) -> Result<TorrentMetadata, String> {
+    bt::parse_torrent(path)
+        .await
+        .map_err(|e| e.into_user_string("parse_torrent"))
 }
 
 #[tauri::command]

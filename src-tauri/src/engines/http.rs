@@ -32,9 +32,37 @@ const HTTP_WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 const MERGE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const MAX_PART_RETRIES: usize = 3;
 
-/// Resolve the target file name via HEAD and report whether it already exists.
-/// Used by the front end to ask before overwriting a user's file.
+struct PreparedDownload {
+    created: Instant,
+    url: String,
+    target_dir: PathBuf,
+    file_name: String,
+    total: u64,
+    exists: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct HttpSession {
+    client: std::sync::OnceLock<reqwest::Client>,
+    creating: tokio::sync::Mutex<()>,
+    probes: tokio::sync::Mutex<std::collections::HashMap<String, PreparedDownload>>,
+}
+
+impl HttpSession {
+    fn client(&self) -> AppResult<reqwest::Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client.clone());
+        }
+        let client = http_client()?;
+        Ok(self.client.get_or_init(|| client).clone())
+    }
+}
+
+const PROBE_TTL: Duration = Duration::from_secs(120);
+
+/// Keep the server-selected name and size together across the conflict dialog.
 pub(crate) async fn probe_target(
+    manager: &Manager,
     url: String,
     destination: Option<String>,
 ) -> AppResult<TargetProbe> {
@@ -45,7 +73,7 @@ pub(crate) async fn probe_target(
             "第一版仅支持 HTTP 和 HTTPS 链接".into(),
         ));
     }
-    let client = http_client()?;
+    let client = manager.http.client()?;
     let response = client
         .head(parsed.clone())
         .send()
@@ -75,18 +103,61 @@ pub(crate) async fn probe_target(
         .map(PathBuf::from)
         .or_else(dirs::download_dir)
         .ok_or("无法确定系统下载目录，请手动填写保存目录")?;
+    validate_name(&file_name)?;
+    let total = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let target = target_dir.join(&file_name);
-    let exists = fs::try_exists(&target).await.unwrap_or(false);
+    let exists = fs::try_exists(&target)
+        .await
+        .map_err(|e| AppError::caused("无法检查同名文件", e))?;
     let suggested_name = if exists {
         suggest_unique_name(&target_dir, &file_name)
     } else {
         file_name.clone()
     };
+    let probe_id = Uuid::new_v4().to_string();
+    let mut probes = manager.http.probes.lock().await;
+    probes.retain(|_, p| p.created.elapsed() < PROBE_TTL);
+    if probes.len() >= 64 {
+        if let Some(oldest) = probes
+            .iter()
+            .min_by_key(|(_, p)| p.created)
+            .map(|(id, _)| id.clone())
+        {
+            probes.remove(&oldest);
+        }
+    }
+    probes.insert(
+        probe_id.clone(),
+        PreparedDownload {
+            created: Instant::now(),
+            url,
+            target_dir,
+            file_name: file_name.clone(),
+            total,
+            exists,
+        },
+    );
     Ok(TargetProbe {
+        probe_id,
         file_name,
         exists,
         suggested_name,
     })
+}
+
+fn validate_name(name: &str) -> AppResult<()> {
+    if name.trim().is_empty()
+        || name.contains(['/', '\\', ':', '\0'])
+        || matches!(name.trim(), "." | "..")
+    {
+        return Err(AppError::InvalidInput("下载文件名无效".into()));
+    }
+    Ok(())
 }
 
 fn suggest_unique_name(dir: &Path, file_name: &str) -> String {
@@ -109,60 +180,57 @@ fn suggest_unique_name(dir: &Path, file_name: &str) -> String {
 }
 
 pub(crate) async fn create_download(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     manager: &Manager,
-    url: String,
-    destination: Option<String>,
+    probe_id: String,
     connections: usize,
     file_name_override: Option<String>,
 ) -> AppResult<DownloadTask> {
-    let parsed =
-        Url::parse(&url).map_err(|_| AppError::InvalidInput("下载链接格式不正确".into()))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(AppError::InvalidInput(
-            "第一版仅支持 HTTP 和 HTTPS 链接".into(),
-        ));
-    }
-    let client = http_client()?;
-    let response = client
-        .head(parsed.clone())
-        .send()
+    let PreparedDownload {
+        url,
+        target_dir,
+        file_name,
+        total,
+        exists,
+        ..
+    } = manager
+        .http
+        .probes
+        .lock()
         .await
-        .map_err(|e| AppError::caused(friendly_error(&e), e))?;
-    if !response.status().is_success() {
-        return Err(AppError::Network(format!(
-            "服务器返回 {}",
-            response.status()
+        .remove(&probe_id)
+        .filter(|probe| probe.created.elapsed() < PROBE_TTL)
+        .ok_or_else(|| AppError::InvalidInput("下载信息已过期，请重新添加链接".into()))?;
+    let overwrite = exists && file_name_override.is_none();
+    let file_name = file_name_override.unwrap_or(file_name);
+    validate_name(&file_name)?;
+    // A pending transfer has part files but no final file yet. Serialize the
+    // target check and insertion, never the HEAD or actual transfer.
+    let creating = manager.http.creating.lock().await;
+    let target = target_dir.join(&file_name);
+    let in_use = manager.tasks.tasks.read().await.values().any(|task| {
+        let info = &task.info;
+        info.bt.is_none()
+            && info.status != TaskStatus::Completed
+            && crate::tasks::store::same_target(
+                &Path::new(&info.destination).join(&info.file_name),
+                &target,
+            )
+    });
+    if in_use {
+        return Err(AppError::InvalidInput(format!(
+            "已有任务在使用文件名 {file_name}，请改用其他目录或文件名"
         )));
     }
-    let total = response
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    let file_name = file_name_override
-        .filter(|name| !name.trim().is_empty())
-        .or_else(|| {
-            response
-                .headers()
-                .get(CONTENT_DISPOSITION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(file_name_from_disposition)
-        })
-        .or_else(|| {
-            parsed
-                .path_segments()?
-                .next_back()
-                .filter(|part| !part.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "download.bin".into());
-    let target_dir = destination
-        .filter(|path| !path.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::download_dir)
-        .ok_or("无法确定系统下载目录，请手动填写保存目录")?;
+    if !overwrite
+        && fs::try_exists(&target)
+            .await
+            .map_err(|e| AppError::caused("无法检查同名文件", e))?
+    {
+        return Err(AppError::InvalidInput(
+            "目标文件已存在，请重新选择文件名".into(),
+        ));
+    }
     fs::create_dir_all(&target_dir)
         .await
         .map_err(|error| format!("无法创建保存目录：{error}"))?;
@@ -194,6 +262,7 @@ pub(crate) async fn create_download(
             connections: effective_connections(total, connections),
         },
     );
+    drop(creating);
     cancel_pending_shutdown(manager);
     lifecycle::persist_http(manager).await;
     spawn_download(app, manager, &id, cancellation);
@@ -202,10 +271,19 @@ pub(crate) async fn create_download(
 
 /// Rebuild an HTTP task from its persisted record. Part-file lengths restore
 /// progress; only tasks that were still active resume transferring.
-pub(crate) async fn restore_task(app: &AppHandle, manager: &Manager, record: &HttpTaskRecord) {
+pub(crate) async fn restore_task(
+    app: &AppHandle<impl tauri::Runtime>,
+    manager: &Manager,
+    record: &HttpTaskRecord,
+) {
     let target = Path::new(&record.destination).join(&record.file_name);
     let segments = segment_count(record.total, record.connections);
-    let downloaded = count_parts(&target, segments).await.min(record.total);
+    // Successful merges remove all part files. Never rescan them for history.
+    let downloaded = if record.status == TaskStatus::Completed {
+        record.total
+    } else {
+        count_parts(&target, segments).await.min(record.total)
+    };
     let resumed = record.status.is_active();
     let status = if resumed {
         TaskStatus::Downloading
@@ -244,7 +322,7 @@ pub(crate) async fn restore_task(app: &AppHandle, manager: &Manager, record: &Ht
 }
 
 pub(crate) fn spawn_download(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     manager: &Manager,
     id: &str,
     cancellation: CancellationToken,
@@ -278,7 +356,7 @@ pub(crate) fn spawn_download(
 }
 
 async fn run_download(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     manager: &Manager,
     id: &str,
     cancellation: &CancellationToken,
@@ -298,14 +376,14 @@ async fn run_download(
     }
     let segments = segment_count(total, connections);
     let segment_size = total.div_ceil(segments as u64);
-    let client = http_client()?;
+    let client = manager.http.client()?;
     let downloaded_bytes = Arc::new(AtomicU64::new(
         count_parts(&target, segments).await.min(total),
     ));
     let next_segment = Arc::new(AtomicUsize::new(0));
-    let mut handles = Vec::new();
+    let mut workers = tokio::task::JoinSet::new();
     for _ in 0..connections {
-        handles.push(tokio::spawn(download_worker(
+        workers.spawn(download_worker(
             client.clone(),
             url.clone(),
             target.clone(),
@@ -315,29 +393,34 @@ async fn run_download(
             next_segment.clone(),
             cancellation.clone(),
             downloaded_bytes.clone(),
-        )));
+        ));
     }
 
     let mut last_bytes = downloaded_bytes.load(Ordering::Relaxed);
     let mut last_time = Instant::now();
-    loop {
+    let period = Duration::from_millis(350);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !workers.is_empty() {
         tokio::select! {
-            _ = cancellation.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_millis(350)) => {
+            _ = cancellation.cancelled() => {
+                // Give workers a chance to flush their part buffers before dropping the set.
+                while workers.join_next().await.is_some() {}
+                return Ok(());
+            }
+            Some(result) = workers.join_next() => result.map_err(|error| error.to_string())??,
+            _ = ticks.tick() => {
                 let downloaded = downloaded_bytes.load(Ordering::Relaxed).min(total);
                 let elapsed = last_time.elapsed().as_secs_f64();
                 let speed = ((downloaded.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
                 last_bytes = downloaded;
                 last_time = Instant::now();
                 lifecycle::update_progress(app, manager, id, downloaded, total, speed, TaskStatus::Downloading).await;
-                if handles.iter().all(|handle| handle.is_finished()) {
-                    break;
-                }
             }
         }
     }
-    for handle in handles {
-        handle.await.map_err(|error| error.to_string())??;
+    if cancellation.is_cancelled() {
+        return Ok(());
     }
     merge_parts(&target, segments, total).await?;
     lifecycle::update_progress(app, manager, id, total, total, 0, TaskStatus::Completed).await;
@@ -606,6 +689,226 @@ fn friendly_error(error: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::{effective_connections, merge_parts, part_path, segment_count};
+
+    #[tokio::test]
+    async fn perf_completed_history_skips_part_scan() {
+        use super::*;
+        let app = tauri::test::mock_app();
+        let manager = Manager::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = HttpTaskRecord {
+            id: "1".into(),
+            url: "http://localhost/file".into(),
+            file_name: "file".into(),
+            destination: dir.path().to_string_lossy().into_owned(),
+            total: 1 << 30,
+            status: TaskStatus::Completed,
+            connections: 32,
+        };
+        let start = Instant::now();
+        for i in 0..20 {
+            record.id = i.to_string();
+            restore_task(app.handle(), &manager, &record).await;
+        }
+        eprintln!("20 completed records: {:?}", start.elapsed());
+        assert_eq!(
+            manager.tasks.tasks.read().await["1"].info.downloaded,
+            1 << 30
+        );
+    }
+
+    #[tokio::test]
+    async fn perf_single_probe_and_prompt_completion() -> anyhow::Result<()> {
+        use super::*;
+        let app = tauri::test::mock_app();
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        let dest = Some(dir.path().to_string_lossy().into_owned());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/file.bin", listener.local_addr()?);
+        let start = Instant::now();
+        let server = tokio::spawn(async move {
+            let mut heads = 0;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0; 4096];
+                let n = socket.read(&mut req).await.unwrap();
+                if req[..n].starts_with(b"HEAD ") {
+                    heads += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(req[..n].starts_with(b"GET "));
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/8\r\nContent-Length: 8\r\nConnection: close\r\n\r\nflashget").await.unwrap();
+                    return (heads, start.elapsed());
+                }
+            }
+        });
+        let probe = probe_target(&manager, url, dest).await?;
+        assert!(!probe.exists);
+        let task =
+            create_download(app.handle(), &manager, probe.probe_id.clone(), 32, None).await?;
+        assert!(
+            create_download(app.handle(), &manager, probe.probe_id, 32, None)
+                .await
+                .is_err()
+        );
+        let (heads, first) = tokio::time::timeout(Duration::from_secs(3), server).await??;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while manager.tasks.tasks.read().await[&task.id].info.status != TaskStatus::Completed {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        eprintln!(
+            "HEAD={heads}, first={first:?}, complete={:?}",
+            start.elapsed()
+        );
+        assert_eq!(fs::read(dir.path().join("file.bin")).await?, b"flashget");
+        assert!(
+            start.elapsed().saturating_sub(first) < Duration::from_millis(300),
+            "completion waited for a progress tick"
+        );
+        assert_eq!(heads, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn perf_http_multisegment_preserves_order() -> anyhow::Result<()> {
+        use super::*;
+        use tokio::io::AsyncBufReadExt;
+        let app = tauri::test::mock_app();
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/file.bin", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let mut sockets = tokio::task::JoinSet::new();
+            for _ in 0..5 {
+                let (mut socket, _) = listener.accept().await?;
+                sockets.spawn(async move {
+                    let mut lines = tokio::io::BufReader::new(&mut socket).lines();
+                    let mut range = None;
+                    while let Some(line) = lines.next_line().await? {
+                        if line.is_empty() {break;}
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            range=Some(value.split_once('-').unwrap().0.parse::<usize>()?);
+                        }
+                    }
+                    if let Some(offset) = range {
+                        let end = offset+2097151;
+                        socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: 2097152\r\nContent-Range: bytes {offset}-{end}/8388608\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+                        socket.write_all(&vec![(offset/2097152) as u8;2097152]).await?;
+                    } else {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8388608\r\nConnection: close\r\n\r\n").await?;
+                    }
+                    Ok::<_,anyhow::Error>(())
+                });
+            }
+            while let Some(s) = sockets.join_next().await {
+                s??;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let start = Instant::now();
+        let probe = probe_target(
+            &manager,
+            url,
+            Some(dir.path().to_string_lossy().into_owned()),
+        )
+        .await?;
+        let task = create_download(app.handle(), &manager, probe.probe_id, 4, None).await?;
+        tokio::time::timeout(Duration::from_secs(10), server).await???;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !manager.tasks.tasks.read().await[&task.id]
+                .info
+                .status
+                .is_terminal()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        eprintln!("HTTP 8 MiB complete: {:?}", start.elapsed());
+        let bytes = fs::read(dir.path().join("file.bin")).await?;
+        assert_eq!(bytes.len(), 8388608);
+        for (index, chunk) in bytes.chunks(2097152).enumerate() {
+            assert!(chunk.iter().all(|b| *b == index as u8));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_does_not_share_http_parts_for_the_same_target() -> anyhow::Result<()> {
+        use super::*;
+        let app = tauri::test::mock_app();
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        for id in ["one", "two"] {
+            manager.http.probes.lock().await.insert(
+                id.into(),
+                PreparedDownload {
+                    created: Instant::now(),
+                    url: format!("http://{}/{id}", listener.local_addr()?),
+                    target_dir: dir.path().to_owned(),
+                    file_name: "same.bin".into(),
+                    total: 8,
+                    exists: false,
+                },
+            );
+        }
+        let (a, b) = tokio::join!(
+            create_download(app.handle(), &manager, "one".into(), 1, None),
+            create_download(app.handle(), &manager, "two".into(), 1, None)
+        );
+        let tasks = manager.tasks.tasks.read().await;
+        for task in tasks.values() {
+            task.engine.cancellation().cancel();
+        }
+        assert_eq!(tasks.len(), 1, "two writers share one part path");
+        assert_ne!(a.is_ok(), b.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepared_download_rechecks_rename_conflicts() -> anyhow::Result<()> {
+        use super::*;
+        let app = tauri::test::mock_app();
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("taken"), b"keep").await?;
+        for (id, rename) in [("a", Some("taken")), ("b", Some("../outside")), ("c", None)] {
+            manager.http.probes.lock().await.insert(
+                id.into(),
+                PreparedDownload {
+                    created: Instant::now(),
+                    url: "http://localhost/file".into(),
+                    target_dir: dir.path().to_owned(),
+                    file_name: "taken".into(),
+                    total: 8,
+                    exists: rename.is_some(),
+                },
+            );
+            assert!(create_download(
+                app.handle(),
+                &manager,
+                id.into(),
+                1,
+                rename.map(String::from)
+            )
+            .await
+            .is_err());
+        }
+        assert!(manager.tasks.tasks.read().await.is_empty());
+        assert_eq!(fs::read(dir.path().join("taken")).await?, b"keep");
+        Ok(())
+    }
 
     #[test]
     fn adapts_connections_to_download_size() {

@@ -1,6 +1,6 @@
 [package]
 name = "flashget"
-version = "0.2.1"
+version = "0.3.0"
 description = "A fast cross-platform download manager"
 authors = ["FlashGet Contributors"]
 edition = "2021"
@@ -11,6 +11,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dev-dependencies]
 tempfile = "3"
+tauri = { version = "2", features = ["test"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
