@@ -82,39 +82,9 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Test
-        # `--lib` only: linking the bin target pulls Tauri's Windows resource
-        # object into the test executable, which the MSVC and GNU linkers
-        # handle differently and breaks on one of them. All tests live in the
-        # library; there are no integration or doc tests.
+        # `--lib` only: the bin target cannot be linked under the GNU
+        # toolchain (DLL export limit), and there are no integration or doc
+        # tests. build.rs links the Windows resource into the test executable
+        # so it starts on Windows (see link_windows_resource_into_tests).
         shell: bash
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib > test-output.log 2>&1
-
-      - name: Show test output
-        if: always()
-        shell: bash
-        run: cat test-output.log
-
-      # The job summary is readable without a token, so a red CI can be
-      # diagnosed from the Actions page alone. github-script brings its own
-      # Node, which the Windows bash does not reliably have on PATH.
-      - name: Summarize failures
-        if: failure()
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require("fs");
-            const log = fs.readFileSync("test-output.log", "utf8");
-            const lines = log.split(/\r?\n/);
-            const interesting = /^(error(\[E\d+\])?:|.*panicked at|.*FAILED|failures:|test result:|---- .* stdout ----|\s+--> |\s*= note:|.*assertion .* failed|.*left:|.*right:|\s*\+\s+|\s*-\s+)/;
-            const picked = [];
-            for (let i = 0; i < lines.length; i++) {
-              if (interesting.test(lines[i])) {
-                picked.push(lines[i]);
-                if (/panicked at|assertion .* failed/.test(lines[i]) && lines[i + 1] !== undefined) picked.push(lines[i + 1]);
-              }
-            }
-            const shown = picked.length ? picked : lines.slice(-60);
-            await core.summary
-              .addHeading(`Rust tests failed on ${process.env.RUNNER_OS}`, 2)
-              .addCodeBlock(shown.slice(0, 120).join("\n"), "text")
-              .write();
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
