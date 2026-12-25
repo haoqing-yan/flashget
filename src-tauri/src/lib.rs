@@ -30,6 +30,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::tasks::list_tasks,
+            commands::tasks::open_task_target,
+            commands::tasks::configure_downloads,
+            commands::tasks::prioritize_download,
             commands::torrent::get_bt_upload_limit,
             commands::torrent::set_bt_upload_limit,
             commands::torrent::parse_torrent,

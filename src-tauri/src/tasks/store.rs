@@ -25,6 +25,10 @@ pub(crate) fn same_target(a: &std::path::Path, b: &std::path::Path) -> bool {
 pub(crate) enum TaskEngine {
     Http {
         cancellation: CancellationToken,
+        /// ETag or Last-Modified captured at probe time. Resumed part requests
+        /// send it as `If-Range`; a 200 reply then means the file changed and
+        /// the stale parts must be discarded.
+        validator: Option<String>,
     },
     Bt {
         handle: Arc<ManagedTorrent>,
@@ -35,7 +39,7 @@ pub(crate) enum TaskEngine {
 impl TaskEngine {
     pub(crate) fn cancellation(&self) -> &CancellationToken {
         match self {
-            Self::Http { cancellation } | Self::Bt { cancellation, .. } => cancellation,
+            Self::Http { cancellation, .. } | Self::Bt { cancellation, .. } => cancellation,
         }
     }
 }
@@ -44,6 +48,8 @@ pub(crate) struct ManagedTask {
     pub(crate) info: DownloadTask,
     pub(crate) engine: TaskEngine,
     pub(crate) connections: usize,
+    pub(crate) order: u64,
+    pub(crate) transfer: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]

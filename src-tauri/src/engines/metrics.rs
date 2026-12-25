@@ -118,6 +118,8 @@ pub struct BtStats {
     pub timeouts: Option<(u64, u64)>,
     pub upload_speed: u64,
     pub restored: bool,
+    pub idle_seconds: u64,
+    pub reconnects: u32,
     pub info_hash: String,
 }
 #[derive(Default)]

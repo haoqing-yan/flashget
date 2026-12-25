@@ -9,6 +9,8 @@ export type TaskStatus =
 export interface BtStats {
   infoHash: string;
   restored: boolean;
+  idleSeconds: number;
+  reconnects: number;
   joined: number;
   left: number;
   active: number;

@@ -111,6 +111,16 @@ input[type="range"] { accent-color: #3972f6; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 9px; padding-top: 4px; }
 .conflict-dialog > svg { color: #e0922a; flex-shrink: 0; }
 .conflict-name { margin: 0; padding: 10px 12px; background: #fff7e5; border-radius: 9px; color: #9a6a16; font-size: 12px; word-break: break-all; }
+.torrent-files-dialog { width: min(640px, 100%); }
+.torrent-files-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 12px; color: #526076; }
+.torrent-files-toolbar .secondary { display: inline-flex; align-items: center; gap: 6px; padding: 7px 11px; font-size: 12px; }
+.torrent-file-list { list-style: none; margin: 0; padding: 0; max-height: min(46vh, 380px); overflow-y: auto; border: 1px solid #e3e8f0; border-radius: 12px; }
+.torrent-file-list li + li { border-top: 1px solid #eef1f6; }
+.torrent-file-list label { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; padding: 9px 12px; font-size: 13px; font-weight: 500; color: #27344a; cursor: pointer; }
+.torrent-file-list label:hover { background: #f6f8fc; }
+.torrent-file-list input { margin: 0; width: 16px; height: 16px; accent-color: #3d6ef5; }
+.torrent-file-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.torrent-file-size { color: #7b879b; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .torrent-dialog { width: min(680px, 100%); max-height: calc(100vh - 48px); overflow: hidden; }
 .torrent-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .torrent-stats div { background: #f3f6fb; border-radius: 11px; padding: 13px; }
@@ -141,6 +151,39 @@ input[type="range"] { accent-color: #3972f6; }
 .toast-success { color: #1f7a4d; background: #edfaf2; border-color: #cdebd9; }
 .toast-info { color: #2c5fae; background: #eef4ff; border-color: #d0e0fa; }
 
+.sidebar { position: sticky; top: 0; height: 100vh; overflow-y: auto; gap: 14px; padding: 20px 16px; }
+.brand { padding-bottom: 6px; }
+nav { gap: 3px; }
+.nav-item { padding: 9px 12px; font-size: 14px; }
+.task-tools, .search-box { display: flex; align-items: center; gap: 8px; }
+.task-tools { flex-wrap: wrap; margin-bottom: 16px; }
+.search-box { flex: 1; min-width: 160px; background: #fff; color: #65738a; border: 1px solid #dfe4ec; border-radius: 9px; padding: 8px 11px; }
+.search-box:focus-within { border-color: #3972f6; }
+.search-box input { background: transparent; color: #27344a; border: 0; outline: none; width: 100%; min-width: 0; font-size: 13px; }
+.search-box small { font-size: 11px; white-space: nowrap; }
+.task-tools button { font-size: 12px; padding: 10px 12px; }
+button:disabled { opacity: .55; cursor: default; }
+.task-list { grid-template-columns: minmax(0, 1fr); }
+.task { grid-template-columns: 42px minmax(0, 1fr) auto; gap: 12px; }
+.task-actions { display: grid; grid-template-columns: repeat(2, 32px); gap: 5px; }
+.task-actions .icon-button { width: 32px; height: 32px; }
+.task-meta { font-size: 11px; color: #697991; }
+.task-title .queued { color: #916113; }
+.prioritize { border: 0; background: #edf3ff; color: #285aba; font-size: 11px; display: flex; gap: 3px; align-items: center; border-radius: 6px; padding: 2px 6px; white-space: nowrap; margin-left: auto; }
+@media (min-width: 951px) and (max-width: 1120px) { .content { padding-inline: 24px; } .header-actions button { padding: 10px 12px; font-size: 14px; } }
+.bt-hint, .settings-help { margin: 8px 0 0; color: #87520e; font-size: 12px; line-height: 1.6; }
+.settings-help { color: #576880; margin-top: -10px; }
+.setting-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.settings .error { color: #b53737; font-size: 12px; }
+.backdrop { z-index: 10; }
+.dialog { max-height: calc(100vh - 48px); overflow-y: auto; }
+.empty { height: auto; min-height: 55vh; }
+@media (max-height: 670px) {
+  .sidebar { padding: 12px; gap: 8px; }
+  .nav-item { padding-block: 6px; }
+  .brand-mark { width: 36px; height: 36px; }
+  .sidebar-foot { padding: 10px; }
+}
 @media (max-width: 850px) {
   .shell { grid-template-columns: 190px 1fr; }
   .content { padding: 30px 25px; }
