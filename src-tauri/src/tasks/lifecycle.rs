@@ -18,7 +18,7 @@ pub(crate) async fn persist_http(manager: &Manager) {
         tasks
             .values()
             .filter_map(|task| match &task.engine {
-                TaskEngine::Http { .. } => Some(HttpTaskRecord {
+                TaskEngine::Http { validator, .. } => Some(HttpTaskRecord {
                     id: task.info.id.clone(),
                     url: task.info.url.clone(),
                     file_name: task.info.file_name.clone(),
@@ -26,6 +26,7 @@ pub(crate) async fn persist_http(manager: &Manager) {
                     total: task.info.total,
                     status: task.info.status,
                     connections: task.connections,
+                    validator: validator.clone(),
                 }),
                 TaskEngine::Bt { .. } => None,
             })
@@ -102,7 +103,7 @@ pub(crate) async fn pause_download(manager: &Manager, id: &str) -> AppResult<()>
                 .map_err(|error| error.to_string())?;
         }
         TaskEngine::Bt { .. } => (),
-        TaskEngine::Http { cancellation } => {
+        TaskEngine::Http { cancellation, .. } => {
             cancellation.cancel();
             // Wait for buffered writes/merge to finish before allowing resume.
             drop(transfer.lock().await);
@@ -138,7 +139,7 @@ pub(crate) async fn resume_download(
             TaskEngine::Bt { handle, .. } if handle.stats().finished => {
                 return Err("任务已经完成".into())
             }
-            TaskEngine::Http { cancellation } => {
+            TaskEngine::Http { cancellation, .. } => {
                 *cancellation = tokio_util::sync::CancellationToken::new()
             }
             _ => (),
@@ -331,6 +332,7 @@ mod tests {
                 total: 1,
                 status: TaskStatus::Completed,
                 connections: 1,
+                validator: None,
             };
             crate::engines::http::restore_task(app.handle(), manager, &record).await;
             persist_http(manager).await;
@@ -356,6 +358,7 @@ mod tests {
                 total: 8,
                 status: TaskStatus::Paused,
                 connections: 1,
+                validator: None,
             };
             crate::engines::http::restore_task(app.handle(), &manager, &record).await;
         }
@@ -398,6 +401,7 @@ mod tests {
             total: 1,
             status: TaskStatus::Downloading,
             connections: 1,
+            validator: None,
         };
         crate::engines::http::restore_task(app.handle(), &manager, &record).await;
         assert_eq!(

@@ -21,6 +21,11 @@ pub(crate) struct HttpTaskRecord {
     pub(crate) total: u64,
     pub(crate) status: TaskStatus,
     pub(crate) connections: usize,
+    /// `ETag` (preferred) or `Last-Modified` from the probe. Sent as `If-Range`
+    /// on resume so a file swapped server-side never gets stitched onto stale
+    /// part files. `None` for records written before this field existed.
+    #[serde(default)]
+    pub(crate) validator: Option<String>,
 }
 
 fn records_path() -> AppResult<PathBuf> {
@@ -68,9 +73,8 @@ mod tests {
     use super::HttpTaskRecord;
     use crate::tasks::TaskStatus;
 
-    #[test]
-    fn record_round_trips_through_json() {
-        let record = HttpTaskRecord {
+    fn sample() -> HttpTaskRecord {
+        HttpTaskRecord {
             id: "abc".into(),
             url: "https://example.com/file.zip".into(),
             file_name: "file.zip".into(),
@@ -78,11 +82,27 @@ mod tests {
             total: 10_000,
             status: TaskStatus::Paused,
             connections: 8,
-        };
+            validator: Some("\"v1\"".into()),
+        }
+    }
+
+    #[test]
+    fn record_round_trips_through_json() {
+        let record = sample();
         let json = serde_json::to_string(&record).unwrap();
         let decoded: HttpTaskRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.id, record.id);
         assert_eq!(decoded.status, TaskStatus::Paused);
         assert_eq!(decoded.connections, 8);
+        assert_eq!(decoded.validator.as_deref(), Some("\"v1\""));
+    }
+
+    #[test]
+    fn record_without_validator_still_loads() {
+        // tasks.json written by a version before If-Range support.
+        let legacy = r#"{"id":"old","url":"https://example.com/a","fileName":"a","destination":"C:/Downloads","total":1,"status":"paused","connections":8}"#;
+        let decoded: HttpTaskRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.id, "old");
+        assert_eq!(decoded.validator, None);
     }
 }

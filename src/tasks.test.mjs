@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { summarize, filterTasks, canControl, sourceLink, readPrefs, runBatch, diagnosis } from './tasks.ts';
+import { summarize, filterTasks, canControl, sourceLink, readPrefs, runBatch, diagnosis, selectionToOnlyFiles } from './tasks.ts';
 
 const tasks = ['downloading','checking','queued','paused','failed','completed'].map((status, i) => ({
   id: String(i), status, fileName: `File ${i}`, destination: 'D:/目录', url: `https://host/${i}`, speed: 128, bt: null,
@@ -40,4 +40,17 @@ test('preferences survive restart; invalid stored values safely fall back', () =
   const defaults = {destination:'', connections:32, max:0, kib:0};
   assert.deepEqual(readPrefs('{'), defaults);
   assert.deepEqual(readPrefs('{"destination":4,"connections":33,"max":-2,"kib":10}'), defaults);
+});
+
+test('torrent file selection: all ticked sends null, partial sends indices, none is rejected', () => {
+  const files = [{path:'a.mkv', length:1}, {path:'b.srt', length:1}, {path:'c.nfo', length:1}];
+  // Everything ticked (or a single-file torrent) -> no restriction at all.
+  assert.equal(selectionToOnlyFiles(files, new Set([0,1,2])), null);
+  assert.equal(selectionToOnlyFiles(files.slice(0,1), new Set([0])), null);
+  // Partial selection -> the ticked indices, in file order.
+  assert.deepEqual(selectionToOnlyFiles(files, new Set([2,0])), [0,2]);
+  // Nothing ticked -> caller must block the submit.
+  assert.equal(selectionToOnlyFiles(files, new Set()), undefined);
+  // Stale indices from a re-parsed torrent are ignored rather than sent.
+  assert.deepEqual(selectionToOnlyFiles(files, new Set([1,7])), [1]);
 });

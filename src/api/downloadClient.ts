@@ -38,6 +38,8 @@ export interface DownloadClient {
   createTorrentDownload(args: {
     path: string;
     destination: string;
+    /** Indices into `parseTorrent().files`; null or omitted = every file. */
+    onlyFiles?: number[] | null;
   }): Promise<DownloadTask>;
   createMagnetDownload(args: {
     magnet: string;

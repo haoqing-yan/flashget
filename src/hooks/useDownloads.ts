@@ -103,8 +103,8 @@ export function useDownloads(initial: Preferences) {
   );
 
   const createBtTask = useCallback(
-    async (path: string, destination: string) => {
-      const task = await downloadClient.createTorrentDownload({ path, destination });
+    async (path: string, destination: string, onlyFiles?: number[] | null) => {
+      const task = await downloadClient.createTorrentDownload({ path, destination, onlyFiles });
       setTasks((current) =>
         current.some((item) => item.id === task.id)
           ? current

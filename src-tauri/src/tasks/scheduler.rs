@@ -206,7 +206,7 @@ pub(crate) async fn dispatch(app: &AppHandle<impl tauri::Runtime>, manager: &Man
             available -= 1;
         }
         let _ = app.emit("download-progress", &task.info);
-        if let TaskEngine::Http { cancellation } = engine {
+        if let TaskEngine::Http { cancellation, .. } = engine {
             http::spawn_download(app, manager, &id, cancellation);
         }
     }

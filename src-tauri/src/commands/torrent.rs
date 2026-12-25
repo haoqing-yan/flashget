@@ -14,8 +14,10 @@ pub(crate) async fn create_torrent_download(
     manager: State<'_, Manager>,
     path: String,
     destination: Option<String>,
+    // Indices into `parse_torrent().files` the user ticked. `None` = all.
+    only_files: Option<Vec<usize>>,
 ) -> Result<crate::tasks::DownloadTask, String> {
-    bt::create_torrent_download(&app, &manager, path, destination)
+    bt::create_torrent_download(&app, &manager, path, destination, only_files)
         .await
         .map_err(|e| e.into_user_string("create_torrent_download"))
 }

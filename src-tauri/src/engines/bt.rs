@@ -84,8 +84,12 @@ pub(crate) async fn create_torrent_download(
     manager: &Manager,
     path: String,
     destination: Option<String>,
+    only_files: Option<Vec<usize>>,
 ) -> AppResult<DownloadTask> {
     let meta = parse_torrent(path.clone()).await?;
+    // Validate before the duplicate-hash short-circuit below, so a stale
+    // selection is reported even when the torrent is already in the list.
+    validate_selection(&only_files, meta.files.len())?;
     let base_dir = destination
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
@@ -126,6 +130,7 @@ pub(crate) async fn create_torrent_download(
             Some(AddTorrentOptions {
                 paused: true,
                 overwrite: true,
+                only_files,
                 output_folder: Some(target.to_string_lossy().into_owned()),
                 force_tracker_interval: Some(TRACKER_REFRESH_INTERVAL),
                 ..Default::default()
@@ -169,6 +174,22 @@ async fn prepare_bt_folder(
             .map_err(|e| AppError::caused("无法创建种子下载文件夹", e))?;
     }
     Ok(target)
+}
+
+/// Reject selections librqbit would panic on. `None` means "every file".
+fn validate_selection(selected: &Option<Vec<usize>>, file_count: usize) -> AppResult<()> {
+    let Some(selected) = selected else {
+        return Ok(());
+    };
+    if selected.is_empty() {
+        return Err(AppError::InvalidInput("请至少选择一个文件".into()));
+    }
+    match selected.iter().find(|index| **index >= file_count) {
+        Some(index) => Err(AppError::InvalidInput(format!(
+            "所选文件序号 {index} 超出种子范围，请重新选择"
+        ))),
+        None => Ok(()),
+    }
 }
 
 async fn task_by_hash(manager: &Manager, hash: &str) -> Option<DownloadTask> {
@@ -729,6 +750,7 @@ mod tests {
             total: 32,
             status: TaskStatus::Paused,
             connections: 1,
+            validator: None,
         };
         crate::engines::http::restore_task(app.handle(), &manager, &record).await;
         manager
@@ -1046,8 +1068,8 @@ mod tests {
         }
         let dest = Some(dir.path().join("out").to_string_lossy().into_owned());
         let (a, b) = tokio::join!(
-            create_torrent_download(app.handle(), &manager, paths[0].clone(), dest.clone()),
-            create_torrent_download(app.handle(), &manager, paths[1].clone(), dest)
+            create_torrent_download(app.handle(), &manager, paths[0].clone(), dest.clone(), None),
+            create_torrent_download(app.handle(), &manager, paths[1].clone(), dest, None)
         );
         let (a, b) = (a?, b?);
         for task in [&a, &b] {
@@ -1056,6 +1078,7 @@ mod tests {
                 &manager,
                 task.url.clone(),
                 Some(dir.path().join("out").to_string_lossy().into_owned()),
+                None,
             )
             .await?;
             assert_eq!(again.id, task.id);
@@ -1069,6 +1092,106 @@ mod tests {
             a.destination, b.destination,
             "distinct torrents share output"
         );
+        Ok(())
+    }
+
+    /// Build a two-file torrent from a directory so file selection can be
+    /// exercised end to end. Returns the .torrent path and the two names.
+    async fn multi_file_torrent(dir: &std::path::Path) -> anyhow::Result<(String, [String; 2])> {
+        let root = dir.join("pack");
+        tokio::fs::create_dir_all(&root).await?;
+        let names = ["alpha.bin", "beta.bin"];
+        for (i, name) in names.iter().enumerate() {
+            tokio::fs::write(root.join(name), vec![b'a' + i as u8; 32768]).await?;
+        }
+        let torrent = librqbit::create_torrent(
+            &root,
+            librqbit::CreateTorrentOptions {
+                name: Some("pack"),
+                piece_length: Some(16384),
+            },
+        )
+        .await?;
+        let path = dir.join("pack.torrent");
+        tokio::fs::write(&path, torrent.as_bytes()?).await?;
+        Ok((
+            path.to_string_lossy().into_owned(),
+            [names[0].into(), names[1].into()],
+        ))
+    }
+
+    #[tokio::test]
+    async fn torrent_file_selection_downloads_only_chosen_files() -> anyhow::Result<()> {
+        use super::*;
+        let app = tauri::test::mock_app();
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        let session = Session::new_with_opts(
+            dir.path().to_owned(),
+            librqbit::SessionOptions {
+                disable_dht: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        *manager.bt.session.lock().await = Some(session.clone());
+        let (path, names) = multi_file_torrent(dir.path()).await?;
+        let dest = Some(dir.path().join("out").to_string_lossy().into_owned());
+        // The user ticks only the second file.
+        let task = create_torrent_download(
+            app.handle(),
+            &manager,
+            path.clone(),
+            dest.clone(),
+            Some(vec![1]),
+        )
+        .await?;
+        let selected = match &manager.tasks.tasks.read().await[&task.id].engine {
+            TaskEngine::Bt { handle, .. } => handle.only_files(),
+            TaskEngine::Http { .. } => unreachable!(),
+        };
+        assert_eq!(selected.as_deref(), Some(&[1][..]));
+        // librqbit creates every file as a placeholder; selection only decides
+        // which pieces are fetched. The placeholder must be empty, not filled.
+        let output = std::path::Path::new(&task.destination);
+        assert!(output.join(&names[1]).exists(), "selected file missing");
+        let skipped = output.join(&names[0]);
+        assert!(
+            !skipped.exists() || tokio::fs::metadata(&skipped).await?.len() == 0,
+            "deselected file must not receive data"
+        );
+        for task in manager.tasks.tasks.read().await.values() {
+            task.engine.cancellation().cancel();
+        }
+        // Empty selections and out-of-range indices are rejected before they
+        // reach the session.
+        session.stop().await;
+        let session = Session::new_with_opts(
+            dir.path().join("fresh"),
+            librqbit::SessionOptions {
+                disable_dht: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        *manager.bt.session.lock().await = Some(session.clone());
+        for bad in [vec![], vec![2], vec![0, 9]] {
+            assert!(
+                matches!(
+                    create_torrent_download(
+                        app.handle(),
+                        &manager,
+                        path.clone(),
+                        dest.clone(),
+                        Some(bad),
+                    )
+                    .await,
+                    Err(AppError::InvalidInput(_))
+                ),
+                "invalid selection must be rejected"
+            );
+        }
+        session.stop().await;
         Ok(())
     }
 

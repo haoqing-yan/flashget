@@ -14,6 +14,7 @@ import { ToastStack } from "./components/ToastStack";
 import { useDownloads } from "./hooks/useDownloads";
 import { useToasts } from "./hooks/useToasts";
 import { ConflictDialog } from "./components/ConflictDialog";
+import { TorrentFilesDialog } from "./components/TorrentFilesDialog";
 import type { DownloadTask } from "./types";
 
 function App() {
@@ -198,7 +199,7 @@ function App() {
                     <button onClick={() => intake.retry(job)}>重试</button>
                     <button onClick={() => intake.remove(job.id)}>移除</button>
                   </>
-                ) : intake.conflict?.job.id === job.id ? "等待确认" : "排队或解析中…"}
+                ) : intake.conflict?.job.id === job.id || intake.choice?.job.id === job.id ? "等待确认" : "排队或解析中…"}
               </div>
             ))}
           </section>
@@ -258,6 +259,9 @@ function App() {
       )}
       {intake.conflict && (
         <ConflictDialog key={intake.conflict.probe.probeId} probe={intake.conflict.probe} onResolve={intake.resolve} />
+      )}
+      {intake.choice && (
+        <TorrentFilesDialog key={intake.choice.job.id} name={intake.choice.name} files={intake.choice.files} onPick={intake.pickFiles} />
       )}
       <ToastStack toasts={toasts} onDismiss={dismiss} />
     </main>

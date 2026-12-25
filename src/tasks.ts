@@ -1,8 +1,22 @@
-import type { DownloadTask, TaskStatus } from './types';
+import type { DownloadTask, TaskStatus, TorrentFile } from './types';
 
 export type TaskFilter = 'all' | TaskStatus;
 export type Control = 'pause' | 'resume';
 export type DownloadStats = Record<TaskStatus, number> & {speed: number; upload: number};
+
+/**
+ * Translate ticked checkboxes into the `onlyFiles` argument the backend
+ * expects. `null` means "no restriction" (every file ticked, which is also
+ * what a single-file torrent amounts to). `undefined` means the user ticked
+ * nothing, which the caller must treat as "not submittable yet". Indices are
+ * returned in file order regardless of the order they were ticked, and ones
+ * that no longer exist (torrent re-parsed) are dropped.
+ */
+export function selectionToOnlyFiles(files: TorrentFile[], ticked: ReadonlySet<number>): number[] | null | undefined {
+  const valid = files.map((_, index) => index).filter(index => ticked.has(index));
+  if (valid.length === 0) return undefined;
+  return valid.length === files.length ? null : valid;
+}
 
 export function summarize(tasks: DownloadTask[]): DownloadStats {
   const stats = { downloading: 0, queued: 0, checking: 0, paused: 0, failed: 0, completed: 0, speed: 0, upload: 0 };
