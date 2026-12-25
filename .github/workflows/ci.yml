@@ -86,5 +86,29 @@ jobs:
         # toolchain (DLL export limit), and there are no integration or doc
         # tests. build.rs links the Windows resource into the test executable
         # so it starts on Windows (see link_windows_resource_into_tests).
-        shell: bash
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+        #
+        # Run through github-script so the tail of the output becomes a
+        # step annotation. Annotations are visible without a token, unlike
+        # the raw log, which matters when diagnosing from outside.
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { execSync } = require("child_process");
+            let status = 0, out = "";
+            try {
+              out = execSync("cargo test --manifest-path src-tauri/Cargo.toml --locked --lib", {
+                encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
+              });
+            } catch (error) {
+              status = error.status ?? 1;
+              out = String(error.stdout ?? "") + String(error.stderr ?? "");
+            }
+            const lines = out.split(/\r?\n/);
+            const keep = lines.filter(l => /^(error|.*panicked at|.*FAILED|failures:|test result:|---- .* stdout ----|\s+--> |\s*= note:|.*assertion|.*left:|.*right:|.*STATUS_)/.test(l));
+            const shown = (keep.length ? keep : lines.slice(-40)).slice(0, 60).join("\n");
+            if (status !== 0) {
+              core.error(`cargo test exited ${status}\n${shown}`, { file: "src-tauri/Cargo.toml" });
+              core.setFailed(`Rust tests failed (exit ${status})`);
+            } else {
+              core.info(shown);
+            }
