@@ -87,20 +87,15 @@ jobs:
         # handle differently and breaks on one of them. All tests live in the
         # library; there are no integration or doc tests.
         #
-        # The job summary is publicly readable without a token, so a failure
-        # here can be diagnosed from the Actions page alone.
+        # Output goes to a file first so a failure can be echoed into the job
+        # summary, which is readable without a token. Node does the extraction
+        # because the Windows runner's bash lacks some coreutils (exit 127).
         shell: bash
         run: |
-          set -o pipefail
-          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --show-output 2>&1 | tee test-output.log
-          status=${PIPESTATUS[0]}
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --show-output > test-output.log 2>&1
+          status=$?
+          cat test-output.log
           if [ "$status" -ne 0 ]; then
-            {
-              echo "## ❌ Rust tests failed on ${{ runner.os }}"
-              echo
-              echo '```'
-              grep -E "error|FAILED|panicked|failures:|test result|-->" test-output.log | head -80
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+            node ./scripts/ci-test-summary.mjs test-output.log "${{ runner.os }}" >> "$GITHUB_STEP_SUMMARY"
             exit "$status"
           fi
