@@ -32,6 +32,12 @@ pub(crate) fn warn_if_firewall_blocks_inbound(app: &tauri::AppHandle<impl tauri:
             }
         });
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // No self-check on other platforms; keep the signature uniform so
+        // callers do not need a cfg of their own.
+        let _ = app;
+    }
 }
 
 /// `Some(true)` when an enabled inbound allow rule matches `program`,

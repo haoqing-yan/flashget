@@ -82,4 +82,8 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+        # `--lib` only: linking the bin target pulls Tauri's Windows resource
+        # object into the test executable, which the MSVC and GNU linkers
+        # handle differently and breaks on one of them. All tests live in the
+        # library; there are no integration or doc tests.
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --show-output
