@@ -10,6 +10,7 @@ pub(crate) struct AppState {
     pub(crate) http: crate::engines::http::HttpSession,
     pub(crate) bt: BtSession,
     pub(crate) shutdown: Shutdown,
+    pub(crate) scheduler: crate::tasks::scheduler::Scheduler,
 }
 
 pub(crate) type Manager = Arc<AppState>;

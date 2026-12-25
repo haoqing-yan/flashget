@@ -124,6 +124,7 @@ pub(crate) async fn create_torrent_download(
         .add_torrent(
             AddTorrent::from_bytes(bytes),
             Some(AddTorrentOptions {
+                paused: true,
                 overwrite: true,
                 output_folder: Some(target.to_string_lossy().into_owned()),
                 force_tracker_interval: Some(TRACKER_REFRESH_INTERVAL),
@@ -253,6 +254,7 @@ pub(crate) async fn create_magnet_download(
             Some(AddTorrentOptions {
                 initial_peers: Some(resolved.seen_peers),
                 only_files: resolved.only_files,
+                paused: true,
                 overwrite: true,
                 output_folder: Some(target.to_string_lossy().into_owned()),
                 force_tracker_interval: Some(TRACKER_REFRESH_INTERVAL),
@@ -273,6 +275,42 @@ pub(crate) async fn create_magnet_download(
         target.to_string_lossy().into_owned(),
     )
     .await)
+}
+
+#[derive(Default)]
+struct StallWatch {
+    idle: Option<Instant>,
+    disconnected: Option<Instant>,
+    last_retry: Option<Instant>,
+}
+
+impl StallWatch {
+    fn idle_seconds(&self, now: Instant) -> u64 {
+        self.idle.map_or(0, |at| now.duration_since(at).as_secs())
+    }
+
+    fn sample(&mut self, now: Instant, status: TaskStatus, peers: usize, received: bool) -> bool {
+        if status != TaskStatus::Downloading || received {
+            self.idle = None;
+            self.disconnected = None;
+            return false;
+        }
+        self.idle.get_or_insert(now);
+        if peers != 0 {
+            self.disconnected = None;
+            return false;
+        }
+        let since = *self.disconnected.get_or_insert(now);
+        if now.duration_since(since).as_secs() < 120
+            || self
+                .last_retry
+                .is_some_and(|at| now.duration_since(at).as_secs() < 300)
+        {
+            return false;
+        }
+        self.last_retry = Some(now);
+        true
+    }
 }
 
 async fn pause_background(
@@ -325,6 +363,8 @@ async fn register_task(
         id.clone(),
         ManagedTask {
             info: task.clone(),
+            order: manager.scheduler.next_order(),
+            transfer: Default::default(),
             engine: TaskEngine::Bt {
                 handle: handle.clone(),
                 cancellation: cancellation.clone(),
@@ -349,7 +389,16 @@ async fn register_task(
         let mut pause_on_restore = restored;
         let mut next_sample = Instant::now();
         let mut next_diag = Instant::now();
+        let mut watch = StallWatch::default();
         while !cancellation.is_cancelled() {
+            let change = manager.bt.changes.lock().await;
+            if cancellation.is_cancelled() {
+                break;
+            }
+            let previous = match manager.tasks.tasks.read().await.get(&id) {
+                Some(task) => task.info.status,
+                None => break,
+            };
             let mut pause_error = None;
             let stats = pause_background(&session, &handle, pause_on_restore)
                 .await
@@ -403,25 +452,53 @@ async fn register_task(
                 next_sample = now + Duration::from_secs(1);
             }
             meter.stats.upload_speed = live.map_or(0, |l| (l.upload_speed.mbps * 1048576.0) as u64);
-            if let Some(task) = manager.tasks.tasks.write().await.get_mut(&id) {
-                task.info.peers_connected = peers_connected;
-                task.info.peers_seen = peers_seen;
-                task.info.bt = Some(meter.stats.clone());
-                task.info.error = pause_error.or_else(|| stats.error.clone());
-            } else {
-                break;
-            }
-            let status = if stats.finished && stats.live.is_none() {
+            let mut status = if stats.finished && stats.live.is_none() {
                 TaskStatus::Completed
-            } else if stats.error.is_some() {
-                TaskStatus::Failed
             } else if initializing {
                 TaskStatus::Checking
+            } else if previous == TaskStatus::Queued
+                || (previous == TaskStatus::Checking
+                    && !restored
+                    && handle.is_paused()
+                    && stats.error.is_none())
+            {
+                TaskStatus::Queued
+            } else if stats.error.is_some() || previous == TaskStatus::Failed {
+                TaskStatus::Failed
             } else if handle.is_paused() {
                 TaskStatus::Paused
             } else {
                 TaskStatus::Downloading
             };
+            if watch.sample(
+                now,
+                status,
+                peers_connected,
+                measured_speed > 0 || stats.finished,
+            ) {
+                if let Err(e) = session.pause(&handle).await {
+                    pause_error = Some(format!("刷新连接失败：{e}"));
+                } else if let Err(e) = session.unpause(&handle).await {
+                    status = TaskStatus::Failed;
+                    pause_error = Some(format!("重新连接失败：{e}"));
+                } else {
+                    meter.stats.reconnects += 1;
+                    last_fetched = None;
+                    smoothed_speed = 0;
+                    tracing::info!(task_id = %id, "BT 无连接，已重新发起节点发现");
+                }
+            }
+            meter.stats.idle_seconds = watch.idle_seconds(now);
+            if let Some(task) = manager.tasks.tasks.write().await.get_mut(&id) {
+                task.info.peers_connected = peers_connected;
+                task.info.peers_seen = peers_seen;
+                task.info.bt = Some(meter.stats.clone());
+                if status != TaskStatus::Failed || previous != TaskStatus::Failed {
+                    task.info.error = pause_error.or_else(|| stats.error.clone());
+                }
+            } else {
+                break;
+            }
             // Periodic per-task diagnosis: the log must answer "no peers" vs
             // "peers but no speed" without reproducing the user's swarm.
             if !handle.is_paused() && !initializing && now >= next_diag {
@@ -446,6 +523,13 @@ async fn register_task(
                 status,
             )
             .await;
+            drop(change);
+            if status != previous
+                && (status == TaskStatus::Queued
+                    || matches!(previous, TaskStatus::Downloading | TaskStatus::Checking))
+            {
+                crate::tasks::scheduler::dispatch(&app, &manager).await;
+            }
             if status == TaskStatus::Completed {
                 break;
             }
@@ -524,10 +608,12 @@ async fn get_or_create_session(
     fs::create_dir_all(&dir)
         .await
         .map_err(|e| format!("无法创建应用配置目录：{e}"))?;
-    let options = bt_options(&dir, load_limit(manager).await?)?;
+    let mut options = bt_options(&dir, load_limit(manager).await?)?;
+    options.ratelimits.download_bps = manager.scheduler.download_bps();
     let session = Session::new_with_opts(target, options)
         .await
         .map_err(|error| format!("初始化 BT 网络失败：{error}"))?;
+    manager.scheduler.attach(&session);
     for item in Api::new(session.clone(), None).api_torrent_list().torrents {
         if let Some(handle) = item.id.and_then(|id| session.get(id.into())) {
             register_task(app, manager, &session, handle, None, item.output_folder).await;
@@ -997,6 +1083,39 @@ mod tests {
     #[test]
     fn falls_back_when_name_has_no_usable_characters() {
         assert_eq!(safe_folder_name("... ", "1234567890"), "torrent-12345678");
+    }
+
+    #[test]
+    fn retry_check_keeps_its_slot_until_the_engine_stops() {
+        use super::*;
+        assert!(crate::tasks::scheduler::occupies_slot(
+            TaskStatus::Checking,
+            true
+        ));
+        assert!(!crate::tasks::scheduler::occupies_slot(
+            TaskStatus::Checking,
+            false
+        ));
+        assert!(!crate::tasks::scheduler::occupies_slot(
+            TaskStatus::Paused,
+            true
+        ));
+    }
+
+    #[test]
+    fn recovery_requires_continuous_disconnection_and_respects_cooldown() {
+        use super::*;
+        let mut watch = StallWatch::default();
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        assert!(!watch.sample(at(0), TaskStatus::Downloading, 0, false));
+        assert!(!watch.sample(at(119), TaskStatus::Paused, 0, false));
+        assert!(!watch.sample(at(120), TaskStatus::Downloading, 0, false));
+        assert!(watch.sample(at(240), TaskStatus::Downloading, 0, false));
+        assert!(!watch.sample(at(361), TaskStatus::Downloading, 0, false));
+        assert!(!watch.sample(at(600), TaskStatus::Downloading, 1, false));
+        assert!(!watch.sample(at(601), TaskStatus::Downloading, 0, true));
+        assert_eq!(watch.idle_seconds(at(601)), 0);
     }
 
     #[test]

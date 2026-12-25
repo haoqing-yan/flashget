@@ -150,7 +150,7 @@ pub(crate) async fn probe_target(
     })
 }
 
-fn validate_name(name: &str) -> AppResult<()> {
+pub(crate) fn validate_name(name: &str) -> AppResult<()> {
     if name.trim().is_empty()
         || name.contains(['/', '\\', ':', '\0'])
         || matches!(name.trim(), "." | "..")
@@ -248,7 +248,7 @@ pub(crate) async fn create_download(
         peers_connected: 0,
         peers_seen: 0,
         bt: None,
-        status: TaskStatus::Downloading,
+        status: TaskStatus::Queued,
         error: None,
     };
     let cancellation = CancellationToken::new();
@@ -256,6 +256,8 @@ pub(crate) async fn create_download(
         id.clone(),
         ManagedTask {
             info: task.clone(),
+            order: manager.scheduler.next_order(),
+            transfer: Default::default(),
             engine: TaskEngine::Http {
                 cancellation: cancellation.clone(),
             },
@@ -265,14 +267,20 @@ pub(crate) async fn create_download(
     drop(creating);
     cancel_pending_shutdown(manager);
     lifecycle::persist_http(manager).await;
-    spawn_download(app, manager, &id, cancellation);
-    Ok(task)
+    crate::tasks::scheduler::dispatch(app, manager).await;
+    Ok(manager
+        .tasks
+        .tasks
+        .read()
+        .await
+        .get(&id)
+        .map_or(task, |t| t.info.clone()))
 }
 
 /// Rebuild an HTTP task from its persisted record. Part-file lengths restore
 /// progress; only tasks that were still active resume transferring.
 pub(crate) async fn restore_task(
-    app: &AppHandle<impl tauri::Runtime>,
+    _app: &AppHandle<impl tauri::Runtime>,
     manager: &Manager,
     record: &HttpTaskRecord,
 ) {
@@ -286,7 +294,7 @@ pub(crate) async fn restore_task(
     };
     let resumed = record.status.is_active();
     let status = if resumed {
-        TaskStatus::Downloading
+        TaskStatus::Queued
     } else {
         record.status
     };
@@ -310,15 +318,13 @@ pub(crate) async fn restore_task(
         record.id.clone(),
         ManagedTask {
             info: task,
-            engine: TaskEngine::Http {
-                cancellation: cancellation.clone(),
-            },
+            order: manager.scheduler.next_order(),
+            transfer: Default::default(),
+            engine: TaskEngine::Http { cancellation },
             connections: record.connections,
         },
     );
-    if resumed {
-        spawn_download(app, manager, &record.id, cancellation);
-    }
+    // The restore coordinator admits transfers only after all records are loaded.
 }
 
 pub(crate) fn spawn_download(
@@ -331,6 +337,14 @@ pub(crate) fn spawn_download(
     let manager = manager.clone();
     let id = id.to_owned();
     tauri::async_runtime::spawn(async move {
+        let transfer = match manager.tasks.tasks.read().await.get(&id) {
+            Some(task) => task.transfer.clone(),
+            None => return,
+        };
+        let guard = transfer.lock().await;
+        if cancellation.is_cancelled() {
+            return;
+        }
         if let Err(error) = run_download(&app, &manager, &id, &cancellation).await {
             if cancellation.is_cancelled() {
                 return;
@@ -351,7 +365,10 @@ pub(crate) fn spawn_download(
                     tracing::debug!(task_id = %id, %emit_error, "发送下载失败事件失败");
                 }
             }
+            lifecycle::persist_http(&manager).await;
         }
+        drop(guard);
+        crate::tasks::scheduler::dispatch(&app, &manager).await;
     });
 }
 
@@ -377,9 +394,10 @@ async fn run_download(
     let segments = segment_count(total, connections);
     let segment_size = total.div_ceil(segments as u64);
     let client = manager.http.client()?;
-    let downloaded_bytes = Arc::new(AtomicU64::new(
-        count_parts(&target, segments).await.min(total),
-    ));
+    let downloaded_bytes = Arc::new(Transfer {
+        bytes: AtomicU64::new(count_parts(&target, segments).await.min(total)),
+        manager: manager.clone(),
+    });
     let next_segment = Arc::new(AtomicUsize::new(0));
     let mut workers = tokio::task::JoinSet::new();
     for _ in 0..connections {
@@ -396,7 +414,7 @@ async fn run_download(
         ));
     }
 
-    let mut last_bytes = downloaded_bytes.load(Ordering::Relaxed);
+    let mut last_bytes = downloaded_bytes.bytes.load(Ordering::Relaxed);
     let mut last_time = Instant::now();
     let period = Duration::from_millis(350);
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -410,7 +428,7 @@ async fn run_download(
             }
             Some(result) = workers.join_next() => result.map_err(|error| error.to_string())??,
             _ = ticks.tick() => {
-                let downloaded = downloaded_bytes.load(Ordering::Relaxed).min(total);
+                let downloaded = downloaded_bytes.bytes.load(Ordering::Relaxed).min(total);
                 let elapsed = last_time.elapsed().as_secs_f64();
                 let speed = ((downloaded.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
                 last_bytes = downloaded;
@@ -427,6 +445,11 @@ async fn run_download(
     Ok(())
 }
 
+struct Transfer {
+    bytes: AtomicU64,
+    manager: Manager,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_worker(
     client: reqwest::Client,
@@ -437,7 +460,7 @@ async fn download_worker(
     segment_size: u64,
     next_segment: Arc<AtomicUsize>,
     cancellation: CancellationToken,
-    downloaded_bytes: Arc<AtomicU64>,
+    downloaded_bytes: Arc<Transfer>,
 ) -> AppResult<()> {
     loop {
         if cancellation.is_cancelled() {
@@ -469,7 +492,7 @@ async fn download_part(
     start: u64,
     end: u64,
     cancellation: CancellationToken,
-    downloaded_bytes: Arc<AtomicU64>,
+    downloaded_bytes: Arc<Transfer>,
 ) -> AppResult<()> {
     let mut last_error = None;
     for attempt in 0..=MAX_PART_RETRIES {
@@ -489,7 +512,10 @@ async fn download_part(
             Err(error) => {
                 last_error = Some(error);
                 if attempt < MAX_PART_RETRIES {
-                    tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))) => (),
+                    }
                 }
             }
         }
@@ -504,19 +530,20 @@ async fn download_part_attempt(
     start: u64,
     end: u64,
     cancellation: &CancellationToken,
-    downloaded_bytes: &AtomicU64,
+    downloaded_bytes: &Transfer,
 ) -> AppResult<()> {
     let existing = fs::metadata(path).await.map(|meta| meta.len()).unwrap_or(0);
     let expected = end - start + 1;
     if existing >= expected {
         return Ok(());
     }
-    let response = client
+    let request = client
         .get(url)
-        .header(RANGE, format!("bytes={}-{}", start + existing, end))
-        .send()
-        .await
-        .map_err(|e| AppError::caused(friendly_error(&e), e))?;
+        .header(RANGE, format!("bytes={}-{}", start + existing, end));
+    let response = tokio::select! {
+        _ = cancellation.cancelled() => return Ok(()),
+        result = request.send() => result.map_err(|e| AppError::caused(friendly_error(&e), e))?,
+    };
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err("服务器不支持多连接分片下载（Range）".into());
     }
@@ -550,10 +577,20 @@ async fn download_part_attempt(
                 return Err(AppError::caused(friendly_error(&error), error));
             }
         };
+        if !crate::tasks::scheduler::consume(&downloaded_bytes.manager, chunk.len(), cancellation)
+            .await?
+        {
+            file.flush()
+                .await
+                .map_err(|e| format!("无法刷新下载数据：{e}"))?;
+            return Ok(());
+        }
         file.write_all(&chunk)
             .await
             .map_err(|error| format!("写入文件失败：{error}"))?;
-        downloaded_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        downloaded_bytes
+            .bytes
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
     }
     file.flush()
         .await
@@ -907,6 +944,50 @@ mod tests {
         }
         assert!(manager.tasks.tasks.read().await.is_empty());
         assert_eq!(fs::read(dir.path().join("taken")).await?, b"keep");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bandwidth_is_shared_between_workers_and_can_be_cancelled() -> anyhow::Result<()> {
+        use super::*;
+        let app = tauri::test::mock_app();
+        let manager = Manager::default();
+        let token = CancellationToken::new();
+        crate::tasks::scheduler::configure(app.handle(), &manager, 0, 16).await?;
+        assert!(crate::tasks::scheduler::consume(&manager, 16384, &token).await?);
+        let second = crate::tasks::scheduler::consume(&manager, 16384, &token);
+        tokio::pin!(second);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut second)
+            .await
+            .is_err());
+        token.cancel();
+        assert!(!second.await?);
+        assert!(
+            crate::tasks::scheduler::configure(app.handle(), &manager, 0, 15)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clearing_limit_releases_existing_waiters() -> anyhow::Result<()> {
+        use super::*;
+        use crate::tasks::scheduler::{configure, consume};
+        let app = tauri::test::mock_app();
+        let manager = Manager::default();
+        let token = CancellationToken::new();
+        configure(app.handle(), &manager, 0, 16).await?;
+        consume(&manager, 16384, &token).await?;
+        let pending = consume(&manager, 16384, &token);
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut pending)
+                .await
+                .is_err()
+        );
+        configure(app.handle(), &manager, 0, 0).await?;
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut pending).await??);
         Ok(())
     }
 

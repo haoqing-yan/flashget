@@ -1,15 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { downloadClient, inTauri, toErrorMessage } from "../api/downloadClient";
-import type { DownloadTask, ProgressPayload, TaskStatus } from "../types";
-
-export type TaskFilter = "all" | "active" | "completed";
-
-export interface DownloadStats {
-  active: number;
-  completed: number;
-  speed: number;
-  upload: number;
-}
+import type { DownloadTask, ProgressPayload } from "../types";
+import { filterTasks, summarize, type Preferences, type TaskFilter } from "../tasks";
 
 function mergeTask(current: DownloadTask[], payload: ProgressPayload): DownloadTask[] {
   if (current.some((task) => task.id === payload.id)) {
@@ -21,7 +13,9 @@ function mergeTask(current: DownloadTask[], payload: ProgressPayload): DownloadT
     : [payload, ...current];
 }
 
-export function useDownloads() {
+export function useDownloads(initial: Preferences) {
+  const [query, setQuery] = useState("");
+  const [ready, setReady] = useState(!inTauri);
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
   const [taskFilter, setTaskFilter] = useState<TaskFilter>("all");
   const [shutdownWhenDone, setShutdownWhenDone] = useState(false);
@@ -58,7 +52,10 @@ export function useDownloads() {
     }).then((stop) => {
       stopProgress = stop;
       if (disposed) return stop();
-      return downloadClient.listTasks().then((saved) => {
+      return downloadClient.configure(initial.max, initial.kib).then(() => {
+        if (disposed) return [];
+        return downloadClient.listTasks();
+      }).then((saved) => {
         if (!disposed) {
           setTasks((current) => [
             ...current,
@@ -68,7 +65,7 @@ export function useDownloads() {
       });
     }).catch((error) => {
       if (!disposed) setRestoreError(toErrorMessage(error));
-    });
+    }).finally(() => { if (!disposed) setReady(true); });
 
     downloadClient.onShutdownScheduled((seconds) => {
       setShutdownNotice(`所有任务已完成，将在 ${seconds} 秒后关闭计算机。关闭下方开关可取消。`);
@@ -87,23 +84,10 @@ export function useDownloads() {
       stopShutdownError?.();
       stopFirewall?.();
     };
-  }, []);
+  }, [initial]);
 
-  const stats = useMemo<DownloadStats>(() => {
-    const active = tasks.filter((task) => task.status !== "completed");
-    return {
-      active: active.length,
-      completed: tasks.filter((task) => task.status === "completed").length,
-      speed: active.reduce((sum, task) => sum + task.speed, 0),
-      upload: tasks.reduce((sum, task) => sum + (task.bt?.uploadSpeed ?? 0), 0),
-    };
-  }, [tasks]);
-
-  const visibleTasks = useMemo(() => {
-    if (taskFilter === "active") return tasks.filter((task) => task.status !== "completed");
-    if (taskFilter === "completed") return tasks.filter((task) => task.status === "completed");
-    return tasks;
-  }, [taskFilter, tasks]);
+  const stats = useMemo(() => summarize(tasks), [tasks]);
+  const visibleTasks = useMemo(() => filterTasks(tasks, taskFilter, query, ready), [taskFilter, tasks, query, ready]);
 
   const createHttpTask = useCallback(
     async (probeId: string, connections: number, fileNameOverride: string | null = null) => {
@@ -147,12 +131,7 @@ export function useDownloads() {
   const control = useCallback(
     async (id: string, action: "pause" | "resume") => {
       await (action === "pause" ? downloadClient.pause(id) : downloadClient.resume(id));
-      const status: TaskStatus = action === "pause" ? "paused" : "downloading";
-      setTasks((current) =>
-        current.map((task) =>
-          task.id === id ? { ...task, status, speed: 0, etaSeconds: null } : task,
-        ),
-      );
+      // Only backend events know whether resume was admitted or queued.
     },
     [],
   );
@@ -188,6 +167,7 @@ export function useDownloads() {
   }, [shutdownWhenDone]);
 
   return {
+    ready, query, setQuery,
     tasks,
     visibleTasks,
     stats,

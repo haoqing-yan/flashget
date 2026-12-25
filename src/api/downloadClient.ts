@@ -26,6 +26,9 @@ export function toErrorMessage(error: unknown): string {
 
 export interface DownloadClient {
   listTasks(): Promise<DownloadTask[]>;
+  configure(max: number, kib: number): Promise<void>;
+  prioritize(id: string): Promise<void>;
+  openTarget(id: string, folder: boolean): Promise<void>;
   createDownload(args: {
     probeId: string;
     connections: number;
@@ -56,6 +59,9 @@ export interface DownloadClient {
 
 export const downloadClient: DownloadClient = {
   listTasks: () => invoke<DownloadTask[]>("list_tasks"),
+  configure: (max, kib) => invoke("configure_downloads", { max, kib }),
+  prioritize: id => invoke("prioritize_download", { id }),
+  openTarget: (id, folder) => invoke("open_task_target", { id, folder }),
   createDownload: (args) => invoke<DownloadTask>("create_download", args),
   probeTarget: (url, destination) =>
     invoke<TargetProbe>("probe_target", { url, destination }),

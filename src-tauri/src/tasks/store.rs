@@ -44,6 +44,8 @@ pub(crate) struct ManagedTask {
     pub(crate) info: DownloadTask,
     pub(crate) engine: TaskEngine,
     pub(crate) connections: usize,
+    pub(crate) order: u64,
+    pub(crate) transfer: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]

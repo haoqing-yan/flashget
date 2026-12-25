@@ -1,23 +1,28 @@
-import { Download, Pause, Play, RotateCcw, Trash2 } from "lucide-react";
+import { ArrowUpToLine, Copy, Download, FileCheck, FolderOpen, Pause, Play, RotateCcw, Trash2 } from "lucide-react";
+import { canControl, diagnosis } from '../tasks';
 import { completionTime, formatBytes, formatEta, statusText } from "../format";
 import type { DownloadTask } from "../types";
 
 interface TaskRowProps {
   task: DownloadTask;
+  busy: boolean;
+  onAction: (task: DownloadTask, action: 'open' | 'folder' | 'copy' | 'prioritize') => void;
   onControl: (id: string, action: "pause" | "resume") => void;
   onDelete: (task: DownloadTask) => void;
 }
 
-export function TaskRow({ task, onControl, onDelete }: TaskRowProps) {
+export function TaskRow({ task, busy, onAction, onControl, onDelete }: TaskRowProps) {
   const progress = task.total ? Math.min(100, (task.downloaded / task.total) * 100) : 0;
-  const active = task.status === "downloading" || task.status === "checking";
+  const active = canControl(task, 'pause');
+  const hint = diagnosis(task);
 
   return (
     <article className="task" key={task.id}>
       <div className={`file-icon ${task.status}`}><Download size={22} /></div>
       <div className="task-main">
         <div className="task-title">
-          <strong>{task.fileName}</strong>
+          <strong title={task.fileName}>{task.fileName}</strong>
+          {task.status === 'queued' && <button disabled={busy} className="prioritize" onClick={() => onAction(task, 'prioritize')}><ArrowUpToLine size={13}/>优先下载</button>}
           <span className={task.status}>{statusText(task.status)}</span>
         </div>
         <div className="progress"><i style={{ width: `${progress}%` }} /></div>
@@ -31,11 +36,13 @@ export function TaskRow({ task, onControl, onDelete }: TaskRowProps) {
           )}
           {task.error && <span className="error" title={task.error}>{task.error}</span>}
         </div>
+        {hint && <p className="bt-hint">{hint}</p>}
         {task.bt && (
           <details className="bt-detail">
             <summary>Peer 诊断　在线 {task.peersConnected} · 传输中 {task.bt.active} · 上传 {formatBytes(task.bt.uploadSpeed)}/s</summary>
             <div>
               <span>已发现 {task.peersSeen}</span>
+              <span>自动重连 {task.bt.reconnects} 次</span>
               <span>累计连上 {task.bt.joined}</span>
               <span>断开 {task.bt.left}</span>
               <span>建连超时 {task.bt.timeouts?.[0] ?? "不可用"}</span>
@@ -47,12 +54,14 @@ export function TaskRow({ task, onControl, onDelete }: TaskRowProps) {
         )}
       </div>
       <div className="task-actions">
-        <button className="icon-button" title={active ? "暂停" : "继续"}
-          disabled={task.status === "completed" || task.status === "checking"}
-          onClick={() => onControl(task.id, active ? "pause" : "resume")}>
-          {active ? <Pause size={18} /> : task.status === "failed" ? <RotateCcw size={18} /> : <Play size={18} />}
-        </button>
-        <button className="icon-button delete-button" title="删除任务" onClick={() => onDelete(task)}>
+        {task.status === 'completed' && !task.bt && <button className="icon-button" title="打开文件" onClick={() => onAction(task, 'open')}><FileCheck size={17}/></button>}
+        {(active || canControl(task, 'resume')) && <button className="icon-button" title={active ? '暂停' : task.status === 'failed' ? '重试' : '继续'}
+          disabled={busy} onClick={() => onControl(task.id, active ? 'pause' : 'resume')}>
+          {active ? <Pause size={17}/> : task.status === 'failed' ? <RotateCcw size={17}/> : <Play size={17}/>}
+        </button>}
+        <button className="icon-button" title="打开保存目录" onClick={() => onAction(task, 'folder')}><FolderOpen size={17}/></button>
+        <button className="icon-button" title={task.bt ? '复制磁力链接' : '复制下载链接'} onClick={() => onAction(task, 'copy')}><Copy size={16}/></button>
+        <button className="icon-button delete-button" disabled={busy} title="删除任务" onClick={() => onDelete(task)}>
           <Trash2 size={17} />
         </button>
       </div>
