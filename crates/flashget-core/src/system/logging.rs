@@ -5,7 +5,11 @@
 
 use crate::bt_metrics::TimeoutLayer;
 use crate::system::config_dir;
-use std::fs::{File, OpenOptions};
+use std::{
+    fs::{File, OpenOptions},
+    path::PathBuf,
+    sync::OnceLock,
+};
 use tracing_subscriber::{
     filter::LevelFilter,
     layer::{Layer, SubscriberExt},
@@ -15,6 +19,16 @@ use tracing_subscriber::{
 
 const LOG_FILE: &str = "flashget.log";
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+static ACTIVE_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Path of the active log file. Exposed so the Tauri shell can open it from a
+/// command; falls back to the configured location when logging is not installed.
+pub fn log_file_path() -> Option<PathBuf> {
+    ACTIVE_LOG_PATH
+        .get()
+        .cloned()
+        .or_else(|| config_dir().ok().map(|dir| dir.join(LOG_FILE)))
+}
 
 /// Install the global subscriber. Must be called once, before any work starts.
 /// Returns an error if the log file cannot be opened or a subscriber is already
@@ -36,7 +50,9 @@ pub fn init() -> Result<(), String> {
         .with(TimeoutLayer)
         .with(file_layer)
         .try_init()
-        .map_err(|error| format!("初始化日志订阅失败：{error}"))
+        .map_err(|error| format!("初始化日志订阅失败：{error}"))?;
+    let _ = ACTIVE_LOG_PATH.set(path);
+    Ok(())
 }
 
 fn open_log_file(path: &std::path::Path) -> Result<File, String> {
@@ -86,5 +102,12 @@ mod tests {
 
         drop(file);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reports_the_active_log_path() {
+        let path = log_file_path().expect("log path resolves");
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some(LOG_FILE));
+        assert_eq!(path.parent(), config_dir().ok().as_deref());
     }
 }

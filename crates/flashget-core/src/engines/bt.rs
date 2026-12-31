@@ -5,8 +5,8 @@ use crate::{
     events::SharedEventSink,
     system::{bt_options, cancel_pending_shutdown, config_dir, TRACKER_REFRESH_INTERVAL},
     tasks::{
-        lifecycle, DownloadTask, ManagedTask, TaskEngine, TaskStatus, TorrentFileInfo,
-        TorrentMetadata,
+        lifecycle, unix_now_millis, DownloadTask, ManagedTask, TaskEngine, TaskStatus,
+        TorrentFileInfo, TorrentMetadata,
     },
 };
 use lava_torrent::torrent::v1::Torrent;
@@ -96,17 +96,28 @@ pub async fn create_torrent_download(
         .or_else(dirs::download_dir)
         .ok_or("无法确定下载目录")?;
     let folder_name = safe_folder_name(&meta.name, &meta.info_hash);
-    let _change = manager.bt.changes.lock().await;
-    let session = get_or_create_session(app, manager, base_dir.clone()).await?;
-    if let Some(task) = task_by_hash(manager, &meta.info_hash).await {
-        if Path::new(&task.destination)
-            .parent()
-            .is_some_and(|parent| crate::tasks::store::same_target(parent, &base_dir))
-        {
-            return Ok(task);
+    {
+        // Short read: duplicate check never spans session/network awaits.
+        let _change = manager.bt.changes.lock().await;
+        if let Some(task) = task_by_hash(manager, &meta.info_hash).await {
+            if Path::new(&task.destination)
+                .parent()
+                .is_some_and(|parent| crate::tasks::store::same_target(parent, &base_dir))
+            {
+                return Ok(task);
+            }
         }
     }
-    let target = prepare_bt_folder(manager, base_dir.join(folder_name), &meta.info_hash).await?;
+    // Per-hash discovery reservation serializes add_torrent for the same hash.
+    let _discovery = manager.bt.resolving.read().await;
+    cancel_pending_shutdown(manager);
+    let (_reservation, _slot) = manager.bt.discovery.acquire(&meta.info_hash).await?;
+    let session = ensure_session(app, manager, base_dir.clone()).await?;
+    let target = {
+        // Only the local folder reservation is serialized; no network awaits.
+        let _change = manager.bt.changes.lock().await;
+        prepare_bt_folder(manager, base_dir.join(folder_name), &meta.info_hash).await?
+    };
     let torrent_id = TorrentIdOrHash::try_from(meta.info_hash.as_str())
         .map_err(|error| format!("种子哈希无效：{error}"))?;
     if session.get(torrent_id).is_some() {
@@ -114,6 +125,11 @@ pub async fn create_torrent_download(
             .api_torrent_details(torrent_id)
             .map_err(|error| format!("读取已有 BT 任务失败：{error}"))?;
         if !paths_match(&details.output_folder, &target) {
+            let transfer = transfer_by_hash(manager, &meta.info_hash).await;
+            let _guard = match transfer.as_ref() {
+                Some(transfer) => Some(transfer.lock().await),
+                None => None,
+            };
             session
                 .delete(torrent_id, false)
                 .await
@@ -124,6 +140,7 @@ pub async fn create_torrent_download(
         }
     }
     let bytes = fs::read(&path).await.map_err(|error| error.to_string())?;
+    // Session I/O and metadata read happen outside `changes`.
     let handle = session
         .add_torrent(
             AddTorrent::from_bytes(bytes),
@@ -141,6 +158,10 @@ pub async fn create_torrent_download(
         .into_handle()
         .ok_or("无法创建 BT 下载会话")?;
 
+    let _change = manager.bt.changes.lock().await;
+    if let Some(task) = task_by_hash(manager, &meta.info_hash).await {
+        return Ok(task);
+    }
     Ok(register_task(
         app,
         manager,
@@ -152,28 +173,51 @@ pub async fn create_torrent_download(
     .await)
 }
 
-// Call under bt.changes, after restoring the session and before registration.
-async fn prepare_bt_folder(
-    manager: &Manager,
-    mut target: PathBuf,
-    hash: &str,
-) -> AppResult<PathBuf> {
+// Call under a short `changes` guard, after the session is ready and before
+// registration. `changes` only protects the target reservation, not I/O.
+async fn prepare_bt_folder(manager: &Manager, target: PathBuf, hash: &str) -> AppResult<PathBuf> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .map_err(|e| AppError::caused("无法创建种子保存目录", e))?;
+    }
     let occupied = manager.tasks.tasks.read().await.values().any(|task| {
         task.info.bt.as_ref().is_some_and(|bt| bt.info_hash != hash)
             && crate::tasks::store::same_target(Path::new(&task.info.destination), &target)
     });
-    if occupied {
-        let name = target.file_name().ok_or("种子目录无效")?.to_string_lossy();
-        target = target.with_file_name(format!("{name}-{}", &hash[..8]));
-        fs::create_dir(&target)
-            .await
-            .map_err(|e| AppError::caused("种子同名目录已被占用，请更换保存目录", e))?;
-    } else {
-        fs::create_dir_all(&target)
-            .await
-            .map_err(|e| AppError::caused("无法创建种子下载文件夹", e))?;
+    let name = target
+        .file_name()
+        .ok_or("种子目录无效")?
+        .to_string_lossy()
+        .into_owned();
+    if !occupied {
+        match fs::create_dir(&target).await {
+            Ok(()) => return Ok(target),
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(AppError::caused("无法创建种子下载文件夹", error));
+            }
+            Err(_) => {}
+        }
     }
-    Ok(target)
+    // Exclusive creation reserves the folder across concurrent torrents with
+    // the same name before either has registered a task.
+    for suffix in 0..64 {
+        let candidate = target.with_file_name(format!(
+            "{name}-{}{}",
+            &hash[..hash.len().min(8)],
+            if suffix == 0 {
+                String::new()
+            } else {
+                format!("-{suffix}")
+            }
+        ));
+        match fs::create_dir(&candidate).await {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(AppError::caused("无法创建种子下载文件夹", error)),
+        }
+    }
+    Err(AppError::Other("同名种子目录过多，请更换保存目录".into()))
 }
 
 /// Reject selections librqbit would panic on. `None` means "every file".
@@ -203,6 +247,19 @@ async fn task_by_hash(manager: &Manager, hash: &str) -> Option<DownloadTask> {
         .map(|task| task.info.clone())
 }
 
+async fn transfer_by_hash(
+    manager: &Manager,
+    hash: &str,
+) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
+    let torrents = manager.bt.torrents.read().await;
+    let id = torrents
+        .iter()
+        .find(|(_, handle)| handle.info_hash().as_string() == hash)
+        .map(|(id, _)| id.clone())?;
+    let tasks = manager.tasks.tasks.read().await;
+    tasks.get(&id).map(|task| task.transfer.clone())
+}
+
 /// Resolve metadata independently; serialize registration with other BT changes.
 pub async fn create_magnet_download(
     app: &SharedEventSink,
@@ -228,14 +285,13 @@ pub async fn create_magnet_download(
     let _permit = manager.bt.discovery.acquire(&info_hash).await?;
     let folder_name = safe_folder_name(parsed.name.as_deref().unwrap_or(""), &info_hash);
     let target = base_dir.join(folder_name);
-    let session = {
+    {
         let _change = manager.bt.changes.lock().await;
-        let session = get_or_create_session(app, manager, base_dir.clone()).await?;
         if let Some(task) = task_by_hash(manager, &info_hash).await {
             return Ok(task);
         }
-        session
-    };
+    }
+    let session = ensure_session(app, manager, base_dir.clone()).await?;
     // Read-only discovery can wait on the network. Only the final insertion
     // mutates the session, so it is safe to cancel discovery at the deadline.
     let started = Instant::now();
@@ -264,11 +320,13 @@ pub async fn create_magnet_download(
         peers = resolved.seen_peers.len(),
         "磁力元数据已获取"
     );
-    let _change = manager.bt.changes.lock().await;
-    if let Some(task) = task_by_hash(manager, &info_hash).await {
-        return Ok(task);
-    }
-    let target = prepare_bt_folder(manager, target, &info_hash).await?;
+    let target = {
+        let _change = manager.bt.changes.lock().await;
+        if let Some(task) = task_by_hash(manager, &info_hash).await {
+            return Ok(task);
+        }
+        prepare_bt_folder(manager, target, &info_hash).await?
+    };
     let handle = session
         .add_torrent(
             AddTorrent::from_bytes(resolved.torrent_bytes),
@@ -287,6 +345,10 @@ pub async fn create_magnet_download(
         .into_handle()
         .ok_or("无法创建 BT 下载会话")?;
 
+    let _change = manager.bt.changes.lock().await;
+    if let Some(task) = task_by_hash(manager, &info_hash).await {
+        return Ok(task);
+    }
     Ok(register_task(
         app,
         manager,
@@ -297,6 +359,24 @@ pub async fn create_magnet_download(
     )
     .await)
 }
+
+/// Fields that trigger a progress event/status rewrite in the BT tick loop.
+type ProgressSig = (
+    TaskStatus,
+    u64,
+    u64,
+    u64,
+    usize,
+    usize,
+    u64,
+    u64,
+    u32,
+    usize,
+    u64,
+    u64,
+    Option<(u64, u64)>,
+    Option<String>,
+);
 
 #[derive(Default)]
 struct StallWatch {
@@ -334,13 +414,49 @@ impl StallWatch {
     }
 }
 
+/// Bounded automatic recovery for transient librqbit errors, so one bad
+/// tracker/check event does not pin the task to Failed forever.
+#[derive(Default)]
+struct ErrorRecovery {
+    retries: u8,
+    next_attempt: Option<Instant>,
+}
+
+impl ErrorRecovery {
+    const MAX_RETRIES: u8 = 3;
+    const BASE_COOLDOWN: Duration = Duration::from_secs(5);
+
+    /// Returns true when a re-check / unpause should be attempted now.
+    fn note_error(&mut self, now: Instant) -> bool {
+        if self.retries >= Self::MAX_RETRIES {
+            return false;
+        }
+        let due = *self.next_attempt.get_or_insert(now + Self::BASE_COOLDOWN);
+        if now < due {
+            return false;
+        }
+        self.retries += 1;
+        self.next_attempt = Some(now + Self::BASE_COOLDOWN * (1u32 << (self.retries - 1)));
+        true
+    }
+
+    fn note_healthy(&mut self) {
+        self.retries = 0;
+        self.next_attempt = None;
+    }
+}
+
+/// Only stop restored *incomplete* torrents; a restored completed torrent must
+/// continue seeding. Non-restored callers keep their explicit pause semantics.
 async fn pause_background(
     session: &Session,
     handle: &std::sync::Arc<librqbit::ManagedTorrent>,
     restored: bool,
 ) -> anyhow::Result<librqbit::TorrentStats> {
     let stats = handle.stats();
-    if (restored || stats.finished) && stats.live.is_some() {
+    // Pause restored incomplete torrents and explicit pauses of finished ones,
+    // but let restored completed torrents keep seeding.
+    if (restored ^ stats.finished) && stats.live.is_some() {
         session.pause(handle).await?;
         return Ok(handle.stats());
     }
@@ -378,14 +494,16 @@ async fn register_task(
         bt: Some(meter.stats.clone()),
         status: TaskStatus::Checking,
         error: None,
+        created_at: unix_now_millis(),
     };
     let cancellation = CancellationToken::new();
+    let transfer = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     manager.tasks.tasks.write().await.insert(
         id.clone(),
         ManagedTask {
             info: task.clone(),
             order: manager.scheduler.next_order(),
-            transfer: Default::default(),
+            transfer: transfer.clone(),
             engine: TaskEngine::Bt {
                 handle: handle.clone(),
                 cancellation: cancellation.clone(),
@@ -407,18 +525,27 @@ async fn register_task(
     tokio::spawn(async move {
         let mut last_fetched: Option<(u64, Instant)> = None;
         let mut smoothed_speed = 0;
-        let mut pause_on_restore = restored;
+        // Restored completed torrents keep seeding instead of being paused.
+        let mut pause_on_restore = restored && !handle.stats().finished;
         let mut next_sample = Instant::now();
         let mut next_diag = Instant::now();
+        let mut next_emit = Instant::now();
+        let mut last_sig: Option<ProgressSig> = None;
         let mut watch = StallWatch::default();
+        let mut recovery = ErrorRecovery::default();
         while !cancellation.is_cancelled() {
-            let change = manager.bt.changes.lock().await;
+            // Per-task transfer serializes this loop with pause/delete/dispatch
+            // for the same torrent, without blocking any other task.
+            let _guard = transfer.lock().await;
             if cancellation.is_cancelled() {
                 break;
             }
-            let previous = match manager.tasks.tasks.read().await.get(&id) {
-                Some(task) => task.info.status,
-                None => break,
+            let previous = {
+                let _change = manager.bt.changes.lock().await;
+                match manager.tasks.tasks.read().await.get(&id) {
+                    Some(task) => task.info.status,
+                    None => break,
+                }
             };
             let mut pause_error = None;
             let stats = pause_background(&session, &handle, pause_on_restore)
@@ -477,14 +604,12 @@ async fn register_task(
                 TaskStatus::Completed
             } else if initializing {
                 TaskStatus::Checking
-            } else if previous == TaskStatus::Queued
-                || (previous == TaskStatus::Checking
-                    && !restored
-                    && handle.is_paused()
-                    && stats.error.is_none())
+            } else if (previous == TaskStatus::Queued
+                || (previous == TaskStatus::Checking && !restored && handle.is_paused()))
+                && stats.error.is_none()
             {
                 TaskStatus::Queued
-            } else if stats.error.is_some() || previous == TaskStatus::Failed {
+            } else if stats.error.is_some() {
                 TaskStatus::Failed
             } else if handle.is_paused() {
                 TaskStatus::Paused
@@ -509,16 +634,107 @@ async fn register_task(
                     tracing::info!(task_id = %id, "BT 无连接，已重新发起节点发现");
                 }
             }
+            if status == TaskStatus::Failed
+                && !stats.finished
+                && !initializing
+                && (!handle.is_paused() || previous == TaskStatus::Failed)
+            {
+                if recovery.note_error(now) {
+                    match session.unpause(&handle).await {
+                        Ok(()) => {
+                            status = TaskStatus::Checking;
+                            pause_error = None;
+                            recovery.note_healthy();
+                            meter.stats.reconnects += 1;
+                            tracing::info!(task_id = %id, "BT 瞬时错误，已自动重新校验并恢复");
+                        }
+                        Err(err) => {
+                            let message = err.to_string();
+                            if message.contains("already live") {
+                                status = TaskStatus::Downloading;
+                                pause_error = None;
+                                recovery.note_healthy();
+                            } else {
+                                pause_error = Some(format!("自动恢复失败：{message}"));
+                            }
+                        }
+                    }
+                }
+            } else if stats.error.is_none()
+                && !initializing
+                && (measured_speed > 0 || stats.finished)
+            {
+                recovery.note_healthy();
+            }
             meter.stats.idle_seconds = watch.idle_seconds(now);
-            if let Some(task) = manager.tasks.tasks.write().await.get_mut(&id) {
-                task.info.peers_connected = peers_connected;
-                task.info.peers_seen = peers_seen;
-                task.info.bt = Some(meter.stats.clone());
+            // Short commit: `changes` protects state transitions only, never
+            // session I/O or progress events. Unchanged cycles skip rewriting.
+            let (should_emit, sig) = {
+                let _change = manager.bt.changes.lock().await;
+                let mut tasks = manager.tasks.tasks.write().await;
+                let Some(task) = tasks.get_mut(&id) else {
+                    break;
+                };
+                if task.info.peers_connected != peers_connected {
+                    task.info.peers_connected = peers_connected;
+                }
+                if task.info.peers_seen != peers_seen {
+                    task.info.peers_seen = peers_seen;
+                }
                 if status != TaskStatus::Failed || previous != TaskStatus::Failed {
                     task.info.error = pause_error.or_else(|| stats.error.clone());
                 }
-            } else {
-                break;
+                let sig = (
+                    status,
+                    stats.progress_bytes,
+                    stats.total_bytes,
+                    speed,
+                    peers_connected,
+                    peers_seen,
+                    meter.stats.upload_speed,
+                    meter.stats.idle_seconds,
+                    meter.stats.reconnects,
+                    meter.stats.active,
+                    meter.stats.joined,
+                    meter.stats.left,
+                    meter.stats.timeouts,
+                    task.info.error.clone(),
+                );
+                let should_emit = !matches!(
+                    last_sig.as_ref(),
+                    Some(last)
+                        if last.0 == sig.0
+                            && last.1 == sig.1
+                            && last.2 == sig.2
+                            && last.3 == sig.3
+                            && last.4 == sig.4
+                            && last.5 == sig.5
+                            && last.6 == sig.6
+                            && last.7 == sig.7
+                            && last.8 == sig.8
+                            && last.9 == sig.9
+                            && last.10 == sig.10
+                            && last.11 == sig.11
+                            && last.12 == sig.12
+                            && last.13 == sig.13
+                ) || now >= next_emit
+                    || status != previous;
+                task.info.bt = Some(meter.stats.clone());
+                (should_emit, sig)
+            };
+            if should_emit {
+                last_sig = Some(sig);
+                next_emit = now + Duration::from_secs(2);
+                lifecycle::update_progress(
+                    &app,
+                    &manager,
+                    &id,
+                    stats.progress_bytes,
+                    stats.total_bytes,
+                    speed,
+                    status,
+                )
+                .await;
             }
             // Periodic per-task diagnosis: the log must answer "no peers" vs
             // "peers but no speed" without reproducing the user's swarm.
@@ -534,17 +750,7 @@ async fn register_task(
                     "bt_status"
                 );
             }
-            lifecycle::update_progress(
-                &app,
-                &manager,
-                &id,
-                stats.progress_bytes,
-                stats.total_bytes,
-                speed,
-                status,
-            )
-            .await;
-            drop(change);
+            drop(_guard);
             if status != previous
                 && (status == TaskStatus::Queued
                     || matches!(previous, TaskStatus::Downloading | TaskStatus::Checking))
@@ -584,7 +790,7 @@ pub async fn get_bt_upload_limit(manager: &Manager) -> AppResult<u32> {
 
 pub async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> AppResult<()> {
     let bps = upload_bps(kib)?;
-    let _change = manager.bt.changes.lock().await;
+    // Disk writes happen outside `changes`.
     let dir = config_dir()?;
     fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
     let temp = dir.join(format!("upload-{}.tmp", Uuid::new_v4()));
@@ -594,6 +800,7 @@ pub async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> AppResult<()> {
     fs::rename(temp, dir.join("upload-kib"))
         .await
         .map_err(|e| format!("保存上传限速失败：{e}"))?;
+    let _change = manager.bt.changes.lock().await;
     *manager.bt.upload_kib.lock().await = Some(kib);
     if let Some(session) = manager.bt.session.lock().await.as_ref() {
         session.ratelimits.set_upload_bps(bps);
@@ -602,24 +809,28 @@ pub async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> AppResult<()> {
 }
 
 pub(crate) async fn restore_if_present(app: &SharedEventSink, manager: &Manager) -> AppResult<()> {
-    let _change = manager.bt.changes.lock().await;
     let dir = config_dir()?;
     if fs::try_exists(dir.join("session/session.json"))
         .await
         .map_err(|e| e.to_string())?
     {
-        get_or_create_session(app, manager, dirs::download_dir().unwrap_or(dir)).await?;
+        ensure_session(app, manager, dirs::download_dir().unwrap_or(dir)).await?;
     }
     Ok(())
 }
 
-async fn get_or_create_session(
+/// Create the BT session once. `bt.creating` serializes initialization while
+/// `bt.session` is held only for short clone/store operations.
+async fn ensure_session(
     app: &SharedEventSink,
     manager: &Manager,
     target: PathBuf,
 ) -> AppResult<std::sync::Arc<Session>> {
-    let mut current = manager.bt.session.lock().await;
-    if let Some(session) = current.as_ref() {
+    if let Some(session) = manager.bt.session.lock().await.as_ref() {
+        return Ok(session.clone());
+    }
+    let _creating = manager.bt.creating.lock().await;
+    if let Some(session) = manager.bt.session.lock().await.as_ref() {
         return Ok(session.clone());
     }
     let dir = config_dir()?;
@@ -632,12 +843,14 @@ async fn get_or_create_session(
         .await
         .map_err(|error| format!("初始化 BT 网络失败：{error}"))?;
     manager.scheduler.attach(&session);
+    // Publish the session before registering restored tasks so their tick loops
+    // can obtain it immediately.
+    *manager.bt.session.lock().await = Some(session.clone());
     for item in Api::new(session.clone(), None).api_torrent_list().torrents {
         if let Some(handle) = item.id.and_then(|id| session.get(id.into())) {
             register_task(app, manager, &session, handle, None, item.output_folder).await;
         }
     }
-    *current = Some(session.clone());
     Ok(session)
 }
 
@@ -1012,6 +1225,7 @@ mod tests {
         )
         .await??;
         let metadata = start.elapsed();
+        assert!(task.created_at > 0, "new BT task must record creation time");
         let handle = manager.bt.torrents.read().await[&task.id].clone();
         tokio::time::timeout(Duration::from_secs(12), handle.wait_until_completed()).await??;
         eprintln!(
@@ -1227,6 +1441,24 @@ mod tests {
     }
 
     #[test]
+    fn transient_bt_errors_retry_a_limited_number_of_times() {
+        use super::*;
+        let mut recovery = ErrorRecovery::default();
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        assert!(!recovery.note_error(at(0)));
+        assert!(!recovery.note_error(at(4)));
+        assert!(recovery.note_error(at(5)));
+        assert!(!recovery.note_error(at(6)));
+        assert!(recovery.note_error(at(10)));
+        assert!(recovery.note_error(at(20)));
+        assert!(!recovery.note_error(at(40)), "retry budget is finite");
+        recovery.note_healthy();
+        assert!(!recovery.note_error(at(41)));
+        assert!(recovery.note_error(at(46)), "health resets budget");
+    }
+
+    #[test]
     fn smooths_measured_download_speed() {
         assert_eq!(smooth_speed(0, 10_000), 10_000);
         assert_eq!(smooth_speed(10_000, 20_000), 13_500);
@@ -1302,6 +1534,9 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(10), full.wait_until_initialized()).await??;
         assert!(full.stats().finished);
+        // A restored completed torrent keeps seeding.
+        super::pause_background(&session, &full, true).await?;
+        assert!(full.live().is_some());
         super::pause_background(&session, &full, false).await?;
         assert!(full.is_paused() && full.stats().finished);
         session.stop().await;

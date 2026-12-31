@@ -56,4 +56,7 @@ pub struct ManagedTask {
 pub struct TaskStore {
     pub tasks: RwLock<HashMap<String, ManagedTask>>,
     pub(crate) saving_http: tokio::sync::Mutex<()>,
+    /// Last serialized HTTP snapshot written to disk, used to skip redundant
+    /// full rewrites when no lifecycle field changed.
+    pub(crate) persisted_http: tokio::sync::Mutex<Option<(std::path::PathBuf, String)>>,
 }

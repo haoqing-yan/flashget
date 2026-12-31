@@ -1,5 +1,14 @@
 use crate::{bt_metrics::BtStats, tasks::TaskStatus};
 use serde::Serialize;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Unix milliseconds, used to give tasks a stable creation order.
+pub fn unix_now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +26,10 @@ pub struct DownloadTask {
     pub bt: Option<BtStats>,
     pub status: TaskStatus,
     pub error: Option<String>,
+    /// Creation timestamp (Unix milliseconds). Zero for tasks restored from
+    /// legacy records that did not store it.
+    #[serde(default)]
+    pub created_at: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]

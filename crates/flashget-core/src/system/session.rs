@@ -33,6 +33,9 @@ const PUBLIC_TRACKERS: &[&str] = &[
 pub(crate) struct BtSession {
     pub(crate) torrents: RwLock<HashMap<String, Arc<ManagedTorrent>>>,
     pub(crate) session: Mutex<Option<Arc<Session>>>,
+    /// Serializes BT session initialization; `session` itself is only held for
+    /// short clone/store operations so slow startups never block task control.
+    pub(crate) creating: Mutex<()>,
     pub(crate) changes: Mutex<()>,
     pub(crate) resolving: RwLock<()>,
     pub(crate) discovery: DiscoveryQueue,

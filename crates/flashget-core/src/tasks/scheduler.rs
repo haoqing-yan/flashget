@@ -95,6 +95,7 @@ pub async fn configure(
     }
     let bps = upload_bps(kib)?;
     {
+        // Only in-memory state and non-blocking limiter updates under `changes`.
         let _change = manager.bt.changes.lock().await;
         let scheduler = &manager.scheduler;
         scheduler.capacity.store(max, Relaxed);
@@ -141,11 +142,12 @@ pub(crate) fn occupies_slot(status: TaskStatus, will_start: bool) -> bool {
     status == TaskStatus::Downloading || (status == TaskStatus::Checking && will_start)
 }
 
-// Serialize admission with pause/delete. Lowering the limit never preempts work.
+// Serialize admission with pause/delete. `changes` only guards the short state
+// read/commit; per-task `transfer` guards session.unpause and its checkpoint.
 pub async fn dispatch(app: &SharedEventSink, manager: &Manager) {
-    let _change = manager.bt.changes.lock().await;
     let max = manager.scheduler.capacity.load(Relaxed);
     let (mut available, pending) = {
+        let _change = manager.bt.changes.lock().await;
         let tasks = manager.tasks.tasks.read().await;
         let running = tasks
             .values()
@@ -167,16 +169,24 @@ pub async fn dispatch(app: &SharedEventSink, manager: &Manager) {
         let mut queue: Vec<_> = tasks
             .values()
             .filter(|t| t.info.status == TaskStatus::Queued)
-            .map(|t| (t.order, t.info.id.clone()))
+            .map(|t| (t.order, t.info.id.clone(), t.transfer.clone()))
             .collect();
-        queue.sort_unstable();
-        (slots, queue)
+        queue.sort_unstable_by_key(|a| a.0);
+        (
+            slots,
+            queue
+                .into_iter()
+                .map(|(_, id, transfer)| (id, transfer))
+                .collect::<Vec<_>>(),
+        )
     };
-    for (_, id) in pending {
+    for (id, transfer) in pending {
         if available == 0 {
             break;
         }
+        let _guard = transfer.lock().await;
         let engine = {
+            let _change = manager.bt.changes.lock().await;
             let mut tasks = manager.tasks.tasks.write().await;
             let Some(task) = tasks.get_mut(&id) else {
                 continue;
@@ -191,21 +201,41 @@ pub async fn dispatch(app: &SharedEventSink, manager: &Manager) {
         let result = match &engine {
             TaskEngine::Http { .. } => Ok(()),
             TaskEngine::Bt { handle, .. } => match manager.bt.session.lock().await.clone() {
-                Some(session) => session.unpause(handle).await.map_err(|e| e.to_string()),
+                Some(session) => session.unpause(handle).await.map_err(|e| {
+                    let message = e.to_string();
+                    if message.contains("already live") {
+                        String::new()
+                    } else {
+                        message
+                    }
+                }),
                 None => Err("BT 会话未启动".to_owned()),
             },
         };
-        let mut tasks = manager.tasks.tasks.write().await;
-        let Some(task) = tasks.get_mut(&id) else {
-            continue;
+        let payload = {
+            let _change = manager.bt.changes.lock().await;
+            let mut tasks = manager.tasks.tasks.write().await;
+            let Some(task) = tasks.get_mut(&id) else {
+                continue;
+            };
+            match result {
+                Ok(_) => {
+                    available -= 1;
+                    Some(task.info.clone())
+                }
+                Err(error) if !error.is_empty() => {
+                    if task.info.status == TaskStatus::Downloading {
+                        task.info.status = TaskStatus::Failed;
+                        task.info.error = Some(error);
+                    }
+                    Some(task.info.clone())
+                }
+                Err(_) => Some(task.info.clone()),
+            }
         };
-        if let Err(error) = result {
-            task.info.status = TaskStatus::Failed;
-            task.info.error = Some(error);
-        } else {
-            available -= 1;
+        if let Some(payload) = payload {
+            app.emit(AppEvent::download_progress(payload));
         }
-        app.emit(AppEvent::download_progress(task.info.clone()));
         if let TaskEngine::Http { cancellation, .. } = engine {
             http::spawn_download(app, manager, &id, cancellation);
         }

@@ -8,12 +8,13 @@ use crate::{
 };
 
 /// Snapshot every HTTP task into the persistent record set. Called after any
-/// lifecycle mutation so a restart rebuilds the same task list.
+/// lifecycle mutation so a restart rebuilds the same task list. Redundant
+/// full rewrites are skipped when the serialized snapshot did not change.
 pub(crate) async fn persist_http(manager: &Manager) {
     // Serialize before taking the snapshot. Atomic rename alone cannot stop a
     // slower, earlier snapshot from replacing the latest one.
     let _save = manager.tasks.saving_http.lock().await;
-    let records: Vec<HttpTaskRecord> = {
+    let mut records: Vec<HttpTaskRecord> = {
         let tasks = manager.tasks.tasks.read().await;
         tasks
             .values()
@@ -32,7 +33,24 @@ pub(crate) async fn persist_http(manager: &Manager) {
             })
             .collect()
     };
-    persistence::save_http_tasks_quiet(&records).await;
+    records.sort_by(|a, b| a.id.cmp(&b.id));
+    let Ok(json) = persistence::serialize_http_tasks(&records) else {
+        return;
+    };
+    let path = match persistence::records_path() {
+        Ok(path) => path,
+        Err(_) => return,
+    };
+    let mut cache = manager.tasks.persisted_http.lock().await;
+    if cache
+        .as_ref()
+        .is_some_and(|(cached_path, cached_json)| cached_path == &path && cached_json == &json)
+    {
+        return;
+    }
+    if persistence::save_http_tasks_quiet(&records).await {
+        *cache = Some((path, json));
+    }
 }
 
 /// The single seam for task lifecycle. All protocol branching lives behind
@@ -42,12 +60,14 @@ pub async fn list_tasks(app: &SharedEventSink, manager: &Manager) -> AppResult<V
     restore_http_tasks_once(app, manager).await?;
     let tasks = manager.tasks.tasks.read().await;
     let mut result: Vec<_> = tasks.values().map(|task| task.info.clone()).collect();
-    result.sort_by(|a, b| b.id.cmp(&a.id));
+    // Stable order by creation time, then id, instead of random UUID order.
+    result.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     Ok(result)
 }
 
 async fn restore_http_tasks_once(app: &SharedEventSink, manager: &Manager) -> AppResult<()> {
-    let change = manager.bt.changes.lock().await;
+    // The `saving_http` lock serializes restoration with concurrent snapshots,
+    // but never spans slow BT session operations.
     let save = manager.tasks.saving_http.lock().await;
     let records = persistence::load_http_tasks().await?;
     for record in &records {
@@ -60,53 +80,73 @@ async fn restore_http_tasks_once(app: &SharedEventSink, manager: &Manager) -> Ap
         }
     }
     drop(save);
-    drop(change);
     super::scheduler::dispatch(app, manager).await;
     Ok(())
 }
 
+/// Pause a task without emitting events or dispatching the queue. Used by the
+/// core and by tests; command handlers should call `pause_download_with_events`.
 pub async fn pause_download(manager: &Manager, id: &str) -> AppResult<()> {
-    let _change = manager.bt.changes.lock().await;
-    let engine = {
+    let (engine, transfer) = {
+        let _change = manager.bt.changes.lock().await;
         let tasks = manager.tasks.tasks.read().await;
-        tasks.get(id).map(|task| task.engine.clone())
-    };
-    let Some(engine) = engine else {
-        return Err(AppError::NotFound("找不到下载任务".into()));
-    };
-    let (status, transfer) = {
-        let tasks = manager.tasks.tasks.read().await;
-        let task = tasks.get(id).ok_or("找不到下载任务")?;
-        (task.info.status, task.transfer.clone())
-    };
-    if !matches!(status, TaskStatus::Queued | TaskStatus::Downloading) {
-        return Ok(());
-    }
-    match engine {
-        TaskEngine::Bt { handle, .. } if status == TaskStatus::Downloading => {
-            let session = manager
-                .bt
-                .session
-                .lock()
-                .await
-                .clone()
-                .ok_or("BT 会话未启动")?;
-            session
-                .pause(&handle)
-                .await
-                .map_err(|error| error.to_string())?;
+        let task = tasks
+            .get(id)
+            .ok_or_else(|| AppError::NotFound("找不到下载任务".into()))?;
+        if !matches!(
+            task.info.status,
+            TaskStatus::Queued | TaskStatus::Downloading
+        ) {
+            return Ok(());
         }
-        TaskEngine::Bt { .. } => (),
+        (task.engine.clone(), task.transfer.clone())
+    };
+
+    match engine {
+        TaskEngine::Bt { handle, .. } => {
+            // Serialize with the BT tick and dispatch for this torrent; the
+            // global `changes` lock is never held across session.pause.
+            let _transfer = transfer.lock().await;
+            let status = {
+                let _change = manager.bt.changes.lock().await;
+                let tasks = manager.tasks.tasks.read().await;
+                match tasks.get(id).map(|task| task.info.status) {
+                    Some(status) => status,
+                    None => return Err(AppError::NotFound("找不到下载任务".into())),
+                }
+            };
+            if status == TaskStatus::Downloading && handle.stats().live.is_some() {
+                let session = manager
+                    .bt
+                    .session
+                    .lock()
+                    .await
+                    .clone()
+                    .ok_or("BT 会话未启动")?;
+                session
+                    .pause(&handle)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            commit_paused(manager, id).await
+        }
         TaskEngine::Http { cancellation, .. } => {
             cancellation.cancel();
-            // Wait for buffered writes/merge to finish before allowing resume.
+            // Wait for buffered writes/merge to finish before allowing resume,
+            // and so a concurrent HTTP failure's Failed status is visible.
             drop(transfer.lock().await);
+            commit_paused(manager, id).await
         }
     }
+}
+
+async fn commit_paused(manager: &Manager, id: &str) -> AppResult<()> {
     {
+        let _change = manager.bt.changes.lock().await;
         let mut tasks = manager.tasks.tasks.write().await;
         let task = tasks.get_mut(id).ok_or("找不到下载任务")?;
-        if task.info.status.is_terminal() {
+        // A terminal status (e.g. HTTP error -> Failed) wins over the pause.
+        if task.info.status.is_terminal() || task.info.status == TaskStatus::Paused {
             return Ok(());
         }
         task.info.status = TaskStatus::Paused;
@@ -114,6 +154,21 @@ pub async fn pause_download(manager: &Manager, id: &str) -> AppResult<()> {
         task.info.eta_seconds = None;
     }
     persist_http(manager).await;
+    Ok(())
+}
+
+/// Command-facing pause: pauses the task, emits its progress snapshot and
+/// admits queued work into the freed slot.
+pub async fn pause_download_with_events(
+    app: &SharedEventSink,
+    manager: &Manager,
+    id: &str,
+) -> AppResult<()> {
+    pause_download(manager, id).await?;
+    if let Some(task) = manager.tasks.tasks.read().await.get(id) {
+        app.emit(AppEvent::download_progress(task.info.clone()));
+    }
+    super::scheduler::dispatch(app, manager).await;
     Ok(())
 }
 
@@ -145,16 +200,19 @@ pub async fn resume_download(app: &SharedEventSink, manager: &Manager, id: &str)
     Ok(())
 }
 
+/// Delete a task without dispatching the queue; command handlers should call
+/// `delete_download_with_events`.
 pub async fn delete_download(manager: &Manager, id: &str) -> AppResult<()> {
-    let _change = manager.bt.changes.lock().await;
-    let engine = {
+    let (engine, transfer) = {
+        let _change = manager.bt.changes.lock().await;
         let tasks = manager.tasks.tasks.read().await;
-        tasks.get(id).map(|task| task.engine.clone())
+        let task = tasks
+            .get(id)
+            .ok_or_else(|| AppError::NotFound("找不到下载任务".into()))?;
+        (task.engine.clone(), task.transfer.clone())
     };
-    let Some(engine) = engine else {
-        return Err(AppError::NotFound("找不到下载任务".into()));
-    };
-    if let TaskEngine::Bt { handle, .. } = engine {
+    let _transfer = transfer.lock().await;
+    if let TaskEngine::Bt { handle, .. } = &engine {
         let session = manager
             .bt
             .session
@@ -167,20 +225,34 @@ pub async fn delete_download(manager: &Manager, id: &str) -> AppResult<()> {
             .await
             .map_err(|error| format!("删除 BT 任务失败：{error}"))?;
     }
-    let task = manager
-        .tasks
-        .tasks
-        .write()
-        .await
-        .remove(id)
-        .ok_or("找不到下载任务")?;
+    let task = {
+        let _change = manager.bt.changes.lock().await;
+        let mut tasks = manager.tasks.tasks.write().await;
+        let removed = tasks.remove(id).ok_or("找不到下载任务")?;
+        if matches!(engine, TaskEngine::Bt { .. }) {
+            manager.bt.torrents.write().await.remove(id);
+        }
+        removed
+    };
     task.engine.cancellation().cancel();
-    drop(task.transfer.lock().await);
-    if let TaskEngine::Bt { .. } = task.engine {
-        manager.bt.torrents.write().await.remove(id);
-    }
     cancel_pending_shutdown(manager);
     persist_http(manager).await;
+    drop(_transfer);
+    // Best-effort cleanup of `.part.*` and merge leftovers.
+    let _ = crate::engines::http::cleanup_task_files(&task.info.destination, &task.info.file_name)
+        .await;
+    Ok(())
+}
+
+/// Command-facing delete: removes the task and admits queued work into the
+/// freed slot.
+pub async fn delete_download_with_events(
+    app: &SharedEventSink,
+    manager: &Manager,
+    id: &str,
+) -> AppResult<()> {
+    delete_download(manager, id).await?;
+    super::scheduler::dispatch(app, manager).await;
     Ok(())
 }
 
@@ -328,6 +400,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persist_http_skips_identical_snapshots() -> anyhow::Result<()> {
+        use super::*;
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        let record = HttpTaskRecord {
+            id: "stable".into(),
+            url: "http://localhost/test".into(),
+            file_name: "test".into(),
+            destination: dir.path().to_string_lossy().into_owned(),
+            total: 1,
+            status: TaskStatus::Paused,
+            connections: 1,
+            validator: None,
+        };
+        crate::engines::http::restore_task(&crate::noop_sink(), &manager, &record).await;
+        persist_http(&manager).await;
+        let path = persistence::records_path()?;
+        let first = tokio::fs::metadata(&path).await?.modified()?;
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        persist_http(&manager).await;
+        assert_eq!(tokio::fs::metadata(&path).await?.modified()?, first);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupted_tasks_json_does_not_hide_list_tasks() -> anyhow::Result<()> {
+        use super::*;
+        let app = crate::noop_sink();
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        let record = HttpTaskRecord {
+            id: "survivor".into(),
+            url: "http://localhost/test".into(),
+            file_name: "test".into(),
+            destination: dir.path().to_string_lossy().into_owned(),
+            total: 1,
+            status: TaskStatus::Paused,
+            connections: 1,
+            validator: None,
+        };
+        crate::engines::http::restore_task(&app, &manager, &record).await;
+        persist_http(&manager).await;
+        tokio::fs::write(persistence::records_path()?, b"{{{broken").await?;
+        let tasks = list_tasks(&app, &manager).await?;
+        assert_eq!(tasks.len(), 1);
+        assert!(persistence::load_http_tasks().await?.is_empty());
+        assert!(persistence::records_path()?
+            .with_extension("json.broken")
+            .exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_tasks_orders_by_created_at_then_id() -> anyhow::Result<()> {
+        use super::*;
+        let app = crate::noop_sink();
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        for (id, created_at) in [("zeta", 200), ("alpha", 100), ("beta", 100)] {
+            manager.tasks.tasks.write().await.insert(
+                id.into(),
+                crate::tasks::ManagedTask {
+                    info: DownloadTask {
+                        id: id.into(),
+                        url: "http://localhost/test".into(),
+                        file_name: id.into(),
+                        destination: dir.path().to_string_lossy().into_owned(),
+                        downloaded: 0,
+                        total: 1,
+                        speed: 0,
+                        eta_seconds: None,
+                        peers_connected: 0,
+                        peers_seen: 0,
+                        bt: None,
+                        status: TaskStatus::Paused,
+                        error: None,
+                        created_at,
+                    },
+                    engine: crate::tasks::TaskEngine::Http {
+                        cancellation: tokio_util::sync::CancellationToken::new(),
+                        validator: None,
+                    },
+                    connections: 1,
+                    order: 1,
+                    transfer: Default::default(),
+                },
+            );
+        }
+        let order: Vec<_> = list_tasks(&app, &manager)
+            .await?
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+        assert_eq!(order, ["alpha", "beta", "zeta"]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn queue_respects_capacity_priority_and_paused_tasks() -> anyhow::Result<()> {
         use super::*;
         let app = crate::noop_sink();
@@ -397,6 +567,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pause_does_not_overwrite_http_failed_status() -> anyhow::Result<()> {
+        use super::*;
+        let manager = Manager::default();
+        let dir = tempfile::tempdir()?;
+        let record = HttpTaskRecord {
+            id: "failing".into(),
+            url: format!(
+                "http://{}/file",
+                tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await?
+                    .local_addr()?
+            ),
+            file_name: "file".into(),
+            destination: dir.path().to_string_lossy().into_owned(),
+            total: 1,
+            status: TaskStatus::Paused,
+            connections: 1,
+            validator: None,
+        };
+        crate::engines::http::restore_task(&crate::noop_sink(), &manager, &record).await;
+        // Simulate the HTTP worker committing a failure while pause waits on
+        // the task's transfer lock.
+        let worker = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                let transfer = manager.tasks.tasks.read().await["failing"].transfer.clone();
+                let _guard = transfer.lock().await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let mut tasks = manager.tasks.tasks.write().await;
+                let task = tasks.get_mut("failing").unwrap();
+                task.info.status = TaskStatus::Failed;
+                task.info.error = Some("连接失败".into());
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            pause_download(&manager, "failing"),
+        )
+        .await??;
+        worker.await?;
+        let info = manager.tasks.tasks.read().await["failing"].info.clone();
+        assert_eq!(info.status, TaskStatus::Failed);
+        assert_eq!(info.error.as_deref(), Some("连接失败"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn file_actions_reject_unfinished_files_and_unsafe_targets() -> anyhow::Result<()> {
         use super::*;
         let dir = tempfile::tempdir()?;
@@ -414,6 +632,7 @@ mod tests {
             bt: None,
             status: TaskStatus::Paused,
             error: None,
+            created_at: 0,
         };
         tokio::fs::write(dir.path().join("note.txt"), b"a").await?;
         assert!(task_target(&task, false).await.is_err());
