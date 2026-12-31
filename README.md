@@ -10,6 +10,7 @@
 - `.torrent` 文件与磁力链接（`magnet:`）下载，支持 Tracker、公共 Tracker 补充、DHT、Peer 和 UPnP
 - "新建任务"支持一次粘贴多行链接（HTTP 与磁力混合），"添加种子"支持一次多选多个文件；逐条独立解析，单条失败不影响其他
 - 添加种子后确认保存目录，并自动创建种子名称文件夹
+- 本地多文件种子（`.torrent`）可选择只下载其中部分文件，默认全选、至少保留一个；单文件种子不弹出选择框
 - 任务列表重启后自动恢复：HTTP 任务按分片进度续传，BT 任务复用校验状态
 - 同名文件冲突时提示选择覆盖、重命名或取消，避免静默覆盖已有数据
 - 实时显示下载进度、实际速度、Peer 数量和预计完成时间
@@ -19,7 +20,6 @@
 - 可选“全部完成后关机”，任务全部成功完成后等待 30 秒再关机
 - 持久化 BT 校验结果，避免每次启动都进行完整校验
 - BT 下载每 3 分钟刷新 Tracker Peer，并同时使用 DHT、PEX、UPnP 和公共 Tracker 补充连接
-- 使用硬件优化的 SHA-1 实现加快首次种子校验
 - Windows 正式版启动时不显示终端窗口
 
 ## 下载安装
@@ -90,44 +90,51 @@ npm run build
 npm run tauri build
 ```
 
-代码检查与测试：
+代码检查与测试（均在仓库根目录执行）：
 
 ```bash
-cd src-tauri
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p flashget-core
+npm test
+npm run build
 ```
 
 ## 项目结构
 
 ```text
-src/
+src/                           # React 前端
 ├── api/downloadClient.ts      # 所有 invoke/listen 的唯一落点 + 错误归一化
 ├── batch.ts                   # 多行链接解析与跨批次并发 intake
 ├── hooks/useDownloads.ts      # 任务状态、事件订阅与控制逻辑
 ├── hooks/useIntake.ts         # 批量任务创建、失败重试与冲突队列
 ├── hooks/useToasts.ts         # 统一错误/提示呈现
-├── components/                # Sidebar / TaskList / TaskRow / AddTaskDialog / ConflictDialog / ToastStack
+├── components/                # Sidebar / TaskList / TaskRow / AddTaskDialog / ConflictDialog / TorrentFilesDialog / DownloadSettings / ToastStack
 ├── App.tsx                    # 界面组装层
 ├── format.ts                  # 字节/时间/状态格式化
+├── tasks.ts                   # 任务过滤、汇总与批量控制等纯函数
 └── types.ts                   # 前后端共享类型契约
 
-src-tauri/src/
-├── lib.rs                     # Tauri 启动、插件与命令注册
-├── main.rs                    # 桌面端入口
-├── app_state.rs               # AppState = TaskStore + BtSession + Shutdown
+crates/flashget-core/src/      # 下载核心库（与 UI 无关的领域逻辑）
+├── lib.rs                     # 模块声明与对外导出
+├── app_state.rs               # AppState / Manager = TaskStore + HttpSession + BtSession + Shutdown + Scheduler
+├── events.rs                  # EventSink 事件契约（进度、关机、防火墙告警）
 ├── error.rs                   # AppError 分类错误与 source chain
-├── commands/                  # 薄 adapter：Tauri 命令 → 领域逻辑
-├── tasks/                     # Task 生命周期 seam、状态契约、模型、持久化
+├── tasks/                     # Task 生命周期、状态契约、模型、持久化、调度
 ├── engines/                   # HTTP 分片下载、BT 会话与进度、指标
 └── system/                    # BT 会话配置、关机调度、日志、防火墙自检、共享配置目录
+
+src-tauri/src/                 # Tauri 2 薄壳
+├── main.rs                    # 桌面端入口
+├── lib.rs                     # Tauri 启动、插件、命令注册与 TauriEventSink（核心事件 → 前端事件）
+└── commands/                  # 薄 adapter：Tauri 命令 → flashget-core
+
+experimental/flashget-native/  # 已归档冻结的 egui 原生实验，不在 workspace、CI 与发布流程内
 ```
 
 ## 当前限制
 
 - 暂不支持浏览器扩展接管下载
 - HTTP 下载暂不支持无 Range 服务器的单流降级
-- 多文件种子暂不支持选择性下载（会下载全部文件）
 
 请只下载和分享你有权使用的内容。
