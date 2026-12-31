@@ -6,7 +6,7 @@ use std::fmt;
 
 /// Broad category of a failure, used in structured logs and diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ErrorKind {
+pub enum ErrorKind {
     InvalidInput,
     NotFound,
     Config,
@@ -18,7 +18,7 @@ pub(crate) enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::InvalidInput => "invalid_input",
             Self::NotFound => "not_found",
@@ -33,7 +33,7 @@ impl ErrorKind {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum AppError {
+pub enum AppError {
     #[error("{0}")]
     InvalidInput(String),
     #[error("{0}")]
@@ -61,7 +61,7 @@ pub(crate) enum AppError {
 }
 
 impl AppError {
-    pub(crate) fn kind(&self) -> ErrorKind {
+    pub fn kind(&self) -> ErrorKind {
         match self {
             Self::InvalidInput(_) => ErrorKind::InvalidInput,
             Self::NotFound(_) => ErrorKind::NotFound,
@@ -77,7 +77,7 @@ impl AppError {
 
     /// Wrap a lower-level error with a friendly context, retaining the source
     /// chain for `Display` on `{:#}` and for structured logs.
-    pub(crate) fn caused<E>(context: impl Into<String>, source: E) -> Self
+    pub fn caused<E>(context: impl Into<String>, source: E) -> Self
     where
         E: std::error::Error + Send + Sync + 'static,
     {
@@ -89,7 +89,7 @@ impl AppError {
 
     /// Emit one structured log line for this failure. Errors crossing a command
     /// boundary call this before converting to a user-facing string.
-    pub(crate) fn log(&self, command: &str) {
+    pub fn log(&self, command: &str) {
         let kind = self.kind().as_str();
         match self {
             Self::Caused { source, .. } => {
@@ -103,7 +103,7 @@ impl AppError {
 
     /// Log with the command name, then flatten to the user-facing message that
     /// the front end expects from a Tauri command's `Err` variant.
-    pub(crate) fn into_user_string(self, command: &str) -> String {
+    pub fn into_user_string(self, command: &str) -> String {
         self.log(command);
         self.to_string()
     }
@@ -127,7 +127,7 @@ impl fmt::Display for ErrorKind {
     }
 }
 
-pub(crate) type AppResult<T> = Result<T, AppError>;
+pub type AppResult<T> = Result<T, AppError>;
 
 #[cfg(test)]
 mod tests {

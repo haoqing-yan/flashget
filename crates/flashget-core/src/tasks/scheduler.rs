@@ -4,6 +4,7 @@ use crate::{
     bt_metrics::upload_bps,
     engines::http,
     error::{AppError, AppResult},
+    events::{AppEvent, SharedEventSink},
 };
 use librqbit::{limits::Limits, Session};
 use std::{
@@ -13,7 +14,6 @@ use std::{
         OnceLock, Weak,
     },
 };
-use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Scheduler {
@@ -84,8 +84,8 @@ pub(crate) async fn consume(
     Ok(true)
 }
 
-pub(crate) async fn configure(
-    app: &AppHandle<impl tauri::Runtime>,
+pub async fn configure(
+    app: &SharedEventSink,
     manager: &Manager,
     max: usize,
     kib: u32,
@@ -112,7 +112,7 @@ pub(crate) async fn configure(
     Ok(())
 }
 
-pub(crate) async fn promote(manager: &Manager, id: &str) -> AppResult<()> {
+pub async fn promote(manager: &Manager, id: &str) -> AppResult<()> {
     let _change = manager.bt.changes.lock().await;
     let mut tasks = manager.tasks.tasks.write().await;
     if !tasks
@@ -142,7 +142,7 @@ pub(crate) fn occupies_slot(status: TaskStatus, will_start: bool) -> bool {
 }
 
 // Serialize admission with pause/delete. Lowering the limit never preempts work.
-pub(crate) async fn dispatch(app: &AppHandle<impl tauri::Runtime>, manager: &Manager) {
+pub async fn dispatch(app: &SharedEventSink, manager: &Manager) {
     let _change = manager.bt.changes.lock().await;
     let max = manager.scheduler.capacity.load(Relaxed);
     let (mut available, pending) = {
@@ -205,7 +205,7 @@ pub(crate) async fn dispatch(app: &AppHandle<impl tauri::Runtime>, manager: &Man
         } else {
             available -= 1;
         }
-        let _ = app.emit("download-progress", &task.info);
+        app.emit(AppEvent::download_progress(task.info.clone()));
         if let TaskEngine::Http { cancellation, .. } = engine {
             http::spawn_download(app, manager, &id, cancellation);
         }

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum TaskStatus {
+pub enum TaskStatus {
     Queued,
     Checking,
     Downloading,
@@ -13,12 +13,12 @@ pub(crate) enum TaskStatus {
 
 impl TaskStatus {
     /// Whether the Task still needs work (used when restoring persisted tasks).
-    pub(crate) fn is_active(self) -> bool {
+    pub fn is_active(self) -> bool {
         matches!(self, Self::Queued | Self::Checking | Self::Downloading)
     }
 
     /// Whether no further work is expected (triggers persistence on completion).
-    pub(crate) fn is_terminal(self) -> bool {
+    pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed)
     }
 }

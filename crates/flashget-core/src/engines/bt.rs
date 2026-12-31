@@ -2,6 +2,7 @@ use crate::{
     app_state::Manager,
     bt_metrics::{upload_bps, BtStats, PeerMeter},
     error::{AppError, AppResult},
+    events::SharedEventSink,
     system::{bt_options, cancel_pending_shutdown, config_dir, TRACKER_REFRESH_INTERVAL},
     tasks::{
         lifecycle, DownloadTask, ManagedTask, TaskEngine, TaskStatus, TorrentFileInfo,
@@ -15,12 +16,11 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use tauri::AppHandle;
 use tokio::fs;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub(crate) async fn parse_torrent(path: String) -> AppResult<TorrentMetadata> {
+pub async fn parse_torrent(path: String) -> AppResult<TorrentMetadata> {
     tokio::task::spawn_blocking(move || read_metadata(path))
         .await
         .map_err(|e| AppError::caused("种子解析线程失败", e))?
@@ -79,8 +79,8 @@ fn read_metadata(path: String) -> AppResult<TorrentMetadata> {
     })
 }
 
-pub(crate) async fn create_torrent_download(
-    app: &AppHandle<impl tauri::Runtime>,
+pub async fn create_torrent_download(
+    app: &SharedEventSink,
     manager: &Manager,
     path: String,
     destination: Option<String>,
@@ -204,8 +204,8 @@ async fn task_by_hash(manager: &Manager, hash: &str) -> Option<DownloadTask> {
 }
 
 /// Resolve metadata independently; serialize registration with other BT changes.
-pub(crate) async fn create_magnet_download(
-    app: &AppHandle<impl tauri::Runtime>,
+pub async fn create_magnet_download(
+    app: &SharedEventSink,
     manager: &Manager,
     magnet: String,
     destination: Option<String>,
@@ -348,7 +348,7 @@ async fn pause_background(
 }
 
 async fn register_task(
-    app: &AppHandle<impl tauri::Runtime>,
+    app: &SharedEventSink,
     manager: &Manager,
     session: &std::sync::Arc<Session>,
     handle: std::sync::Arc<librqbit::ManagedTorrent>,
@@ -404,7 +404,7 @@ async fn register_task(
     let manager = manager.clone();
     let app = app.clone();
     let session = session.clone();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let mut last_fetched: Option<(u64, Instant)> = None;
         let mut smoothed_speed = 0;
         let mut pause_on_restore = restored;
@@ -578,11 +578,11 @@ async fn load_limit(manager: &Manager) -> AppResult<u32> {
     Ok(value)
 }
 
-pub(crate) async fn get_bt_upload_limit(manager: &Manager) -> AppResult<u32> {
+pub async fn get_bt_upload_limit(manager: &Manager) -> AppResult<u32> {
     load_limit(manager).await
 }
 
-pub(crate) async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> AppResult<()> {
+pub async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> AppResult<()> {
     let bps = upload_bps(kib)?;
     let _change = manager.bt.changes.lock().await;
     let dir = config_dir()?;
@@ -601,10 +601,7 @@ pub(crate) async fn set_bt_upload_limit(manager: &Manager, kib: u32) -> AppResul
     Ok(())
 }
 
-pub(crate) async fn restore_if_present(
-    app: &AppHandle<impl tauri::Runtime>,
-    manager: &Manager,
-) -> AppResult<()> {
+pub(crate) async fn restore_if_present(app: &SharedEventSink, manager: &Manager) -> AppResult<()> {
     let _change = manager.bt.changes.lock().await;
     let dir = config_dir()?;
     if fs::try_exists(dir.join("session/session.json"))
@@ -617,7 +614,7 @@ pub(crate) async fn restore_if_present(
 }
 
 async fn get_or_create_session(
-    app: &AppHandle<impl tauri::Runtime>,
+    app: &SharedEventSink,
     manager: &Manager,
     target: PathBuf,
 ) -> AppResult<std::sync::Arc<Session>> {
@@ -724,7 +721,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn perf_stalled_magnet_does_not_block_task_controls() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let tracker = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -752,12 +749,12 @@ mod tests {
             connections: 1,
             validator: None,
         };
-        crate::engines::http::restore_task(app.handle(), &manager, &record).await;
+        crate::engines::http::restore_task(&app, &manager, &record).await;
         manager
             .shutdown
             .scheduled
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let add = create_magnet_download(app.handle(), &manager, link, Some(dest));
+        let add = create_magnet_download(&app, &manager, link, Some(dest));
         tokio::pin!(add);
         let _socket = tokio::select! {
             r = tokio::time::timeout(Duration::from_secs(3), tracker.accept()) => r??,
@@ -792,7 +789,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batch_duplicate_hash_does_not_start_a_second_discovery() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let tracker = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -810,14 +807,13 @@ mod tests {
             "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=http://{}/announce",
             tracker.local_addr()?
         );
-        let first = create_magnet_download(app.handle(), &manager, link.clone(), dest.clone());
+        let first = create_magnet_download(&app, &manager, link.clone(), dest.clone());
         tokio::pin!(first);
         let _socket = tokio::select! {
             r = tokio::time::timeout(Duration::from_secs(3), tracker.accept()) => r??,
             _ = &mut first => anyhow::bail!("first request did not start"),
         };
-        let second =
-            create_magnet_download(app.handle(), &manager, format!("{link}&dn=alias"), dest);
+        let second = create_magnet_download(&app, &manager, format!("{link}&dn=alias"), dest);
         tokio::select! {
             r = tokio::time::timeout(Duration::from_secs(2), tracker.accept()) => {r??; anyhow::bail!("duplicate hash started a second tracker request");},
             r = second => assert!(matches!(r, Err(AppError::InvalidInput(_)))),
@@ -829,7 +825,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batch_limits_discovery_and_releases_slots_on_cancel() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let tracker = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -846,7 +842,7 @@ mod tests {
         let mut sockets = Vec::new();
         for i in 1..=5 {
             let manager = manager.clone();
-            let app = app.handle().clone();
+            let app = app.clone();
             let dest = dir.path().to_string_lossy().into_owned();
             let link = format!(
                 "magnet:?xt=urn:btih:{i:040x}&tr=http://{}/announce",
@@ -879,7 +875,7 @@ mod tests {
         }
         assert!(manager.bt.resolving.try_write().is_ok());
         let retry = create_magnet_download(
-            app.handle(),
+            &app,
             &manager,
             format!(
                 "magnet:?xt=urn:btih:{:040x}&tr=http://{}/announce",
@@ -905,7 +901,7 @@ mod tests {
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener,
         };
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("sample.bin");
@@ -1008,7 +1004,7 @@ mod tests {
         let task = tokio::time::timeout(
             Duration::from_secs(8),
             create_magnet_download(
-                app.handle(),
+                &app,
                 &manager,
                 link,
                 Some(dir.path().to_string_lossy().into_owned()),
@@ -1038,7 +1034,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batch_same_name_torrents_never_write_to_one_folder() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let session = Session::new_with_opts(
@@ -1068,13 +1064,13 @@ mod tests {
         }
         let dest = Some(dir.path().join("out").to_string_lossy().into_owned());
         let (a, b) = tokio::join!(
-            create_torrent_download(app.handle(), &manager, paths[0].clone(), dest.clone(), None),
-            create_torrent_download(app.handle(), &manager, paths[1].clone(), dest, None)
+            create_torrent_download(&app, &manager, paths[0].clone(), dest.clone(), None),
+            create_torrent_download(&app, &manager, paths[1].clone(), dest, None)
         );
         let (a, b) = (a?, b?);
         for task in [&a, &b] {
             let again = create_torrent_download(
-                app.handle(),
+                &app,
                 &manager,
                 task.url.clone(),
                 Some(dir.path().join("out").to_string_lossy().into_owned()),
@@ -1123,7 +1119,7 @@ mod tests {
     #[tokio::test]
     async fn torrent_file_selection_downloads_only_chosen_files() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let session = Session::new_with_opts(
@@ -1138,14 +1134,9 @@ mod tests {
         let (path, names) = multi_file_torrent(dir.path()).await?;
         let dest = Some(dir.path().join("out").to_string_lossy().into_owned());
         // The user ticks only the second file.
-        let task = create_torrent_download(
-            app.handle(),
-            &manager,
-            path.clone(),
-            dest.clone(),
-            Some(vec![1]),
-        )
-        .await?;
+        let task =
+            create_torrent_download(&app, &manager, path.clone(), dest.clone(), Some(vec![1]))
+                .await?;
         let selected = match &manager.tasks.tasks.read().await[&task.id].engine {
             TaskEngine::Bt { handle, .. } => handle.only_files(),
             TaskEngine::Http { .. } => unreachable!(),
@@ -1178,14 +1169,8 @@ mod tests {
         for bad in [vec![], vec![2], vec![0, 9]] {
             assert!(
                 matches!(
-                    create_torrent_download(
-                        app.handle(),
-                        &manager,
-                        path.clone(),
-                        dest.clone(),
-                        Some(bad),
-                    )
-                    .await,
+                    create_torrent_download(&app, &manager, path.clone(), dest.clone(), Some(bad),)
+                        .await,
                     Err(AppError::InvalidInput(_))
                 ),
                 "invalid selection must be rejected"

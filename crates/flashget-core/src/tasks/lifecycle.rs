@@ -2,10 +2,10 @@ use crate::{
     app_state::Manager,
     engines::bt,
     error::{AppError, AppResult},
+    events::{AppEvent, SharedEventSink},
     system::{cancel_pending_shutdown, schedule_shutdown_if_ready},
     tasks::{persistence, DownloadTask, HttpTaskRecord, TaskEngine, TaskStatus},
 };
-use tauri::{AppHandle, Emitter};
 
 /// Snapshot every HTTP task into the persistent record set. Called after any
 /// lifecycle mutation so a restart rebuilds the same task list.
@@ -37,10 +37,7 @@ pub(crate) async fn persist_http(manager: &Manager) {
 
 /// The single seam for task lifecycle. All protocol branching lives behind
 /// this interface; commands are thin adapters that only translate Tauri state.
-pub(crate) async fn list_tasks(
-    app: &AppHandle<impl tauri::Runtime>,
-    manager: &Manager,
-) -> AppResult<Vec<DownloadTask>> {
+pub async fn list_tasks(app: &SharedEventSink, manager: &Manager) -> AppResult<Vec<DownloadTask>> {
     bt::restore_if_present(app, manager).await?;
     restore_http_tasks_once(app, manager).await?;
     let tasks = manager.tasks.tasks.read().await;
@@ -49,10 +46,7 @@ pub(crate) async fn list_tasks(
     Ok(result)
 }
 
-async fn restore_http_tasks_once(
-    app: &AppHandle<impl tauri::Runtime>,
-    manager: &Manager,
-) -> AppResult<()> {
+async fn restore_http_tasks_once(app: &SharedEventSink, manager: &Manager) -> AppResult<()> {
     let change = manager.bt.changes.lock().await;
     let save = manager.tasks.saving_http.lock().await;
     let records = persistence::load_http_tasks().await?;
@@ -71,7 +65,7 @@ async fn restore_http_tasks_once(
     Ok(())
 }
 
-pub(crate) async fn pause_download(manager: &Manager, id: &str) -> AppResult<()> {
+pub async fn pause_download(manager: &Manager, id: &str) -> AppResult<()> {
     let _change = manager.bt.changes.lock().await;
     let engine = {
         let tasks = manager.tasks.tasks.read().await;
@@ -123,11 +117,7 @@ pub(crate) async fn pause_download(manager: &Manager, id: &str) -> AppResult<()>
     Ok(())
 }
 
-pub(crate) async fn resume_download(
-    app: &AppHandle<impl tauri::Runtime>,
-    manager: &Manager,
-    id: &str,
-) -> AppResult<()> {
+pub async fn resume_download(app: &SharedEventSink, manager: &Manager, id: &str) -> AppResult<()> {
     {
         let _change = manager.bt.changes.lock().await;
         let mut tasks = manager.tasks.tasks.write().await;
@@ -148,14 +138,14 @@ pub(crate) async fn resume_download(
         task.info.status = TaskStatus::Queued;
         task.info.error = None;
         task.order = manager.scheduler.next_order();
-        let _ = app.emit("download-progress", &task.info);
+        app.emit(AppEvent::download_progress(task.info.clone()));
     }
     super::scheduler::dispatch(app, manager).await;
     persist_http(manager).await;
     Ok(())
 }
 
-pub(crate) async fn delete_download(manager: &Manager, id: &str) -> AppResult<()> {
+pub async fn delete_download(manager: &Manager, id: &str) -> AppResult<()> {
     let _change = manager.bt.changes.lock().await;
     let engine = {
         let tasks = manager.tasks.tasks.read().await;
@@ -195,7 +185,7 @@ pub(crate) async fn delete_download(manager: &Manager, id: &str) -> AppResult<()
 }
 
 pub(crate) async fn update_progress(
-    app: &AppHandle<impl tauri::Runtime>,
+    app: &SharedEventSink,
     manager: &Manager,
     id: &str,
     downloaded: u64,
@@ -217,9 +207,7 @@ pub(crate) async fn update_progress(
     };
     let http = payload.as_ref().is_some_and(|p| p.bt.is_none());
     if let Some(payload) = payload {
-        if let Err(error) = app.emit("download-progress", payload) {
-            tracing::debug!(task_id = %id, %error, "发送下载进度事件失败");
-        }
+        app.emit(AppEvent::download_progress(payload));
     }
     if status.is_terminal() && http {
         persist_http(manager).await;
@@ -229,10 +217,7 @@ pub(crate) async fn update_progress(
     }
 }
 
-pub(crate) async fn task_target(
-    task: &DownloadTask,
-    folder: bool,
-) -> AppResult<std::path::PathBuf> {
+pub async fn task_target(task: &DownloadTask, folder: bool) -> AppResult<std::path::PathBuf> {
     let dir = std::path::PathBuf::from(&task.destination);
     if !dir.is_absolute() || !tokio::fs::metadata(&dir).await.is_ok_and(|m| m.is_dir()) {
         return Err(AppError::NotFound("下载目录不存在或路径无效".into()));
@@ -319,7 +304,7 @@ mod tests {
     async fn batch_persistence_never_replaces_new_tasks_with_an_older_snapshot(
     ) -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let (app, manager, dir) = (&app, &manager, &dir);
@@ -334,7 +319,7 @@ mod tests {
                 connections: 1,
                 validator: None,
             };
-            crate::engines::http::restore_task(app.handle(), manager, &record).await;
+            crate::engines::http::restore_task(app, manager, &record).await;
             persist_http(manager).await;
         };
         futures_util::future::join_all((0..64).map(add)).await;
@@ -345,7 +330,7 @@ mod tests {
     #[tokio::test]
     async fn queue_respects_capacity_priority_and_paused_tasks() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -360,11 +345,11 @@ mod tests {
                 connections: 1,
                 validator: None,
             };
-            crate::engines::http::restore_task(app.handle(), &manager, &record).await;
+            crate::engines::http::restore_task(&app, &manager, &record).await;
         }
-        crate::tasks::scheduler::configure(app.handle(), &manager, 1, 0).await?;
+        crate::tasks::scheduler::configure(&app, &manager, 1, 0).await?;
         for id in ["first", "second", "third"] {
-            resume_download(app.handle(), &manager, id).await?;
+            resume_download(&app, &manager, id).await?;
         }
         assert_eq!(
             manager.tasks.tasks.read().await["second"].info.status,
@@ -378,7 +363,7 @@ mod tests {
             pause_download(&manager, "first"),
         )
         .await??;
-        crate::tasks::scheduler::dispatch(app.handle(), &manager).await;
+        crate::tasks::scheduler::dispatch(&app, &manager).await;
         let tasks = manager.tasks.tasks.read().await;
         assert_eq!(tasks["first"].info.status, TaskStatus::Paused);
         assert_eq!(tasks["second"].info.status, TaskStatus::Queued);
@@ -390,7 +375,7 @@ mod tests {
     #[tokio::test]
     async fn restore_waits_for_full_snapshot_before_admitting_transfers() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let record = HttpTaskRecord {
@@ -403,7 +388,7 @@ mod tests {
             connections: 1,
             validator: None,
         };
-        crate::engines::http::restore_task(app.handle(), &manager, &record).await;
+        crate::engines::http::restore_task(&app, &manager, &record).await;
         assert_eq!(
             manager.tasks.tasks.read().await["restoring"].info.status,
             TaskStatus::Queued

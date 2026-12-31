@@ -1,6 +1,7 @@
 use crate::{
     app_state::Manager,
     error::{AppError, AppResult},
+    events::{AppEvent, SharedEventSink},
     system::cancel_pending_shutdown,
     tasks::{
         lifecycle, DownloadTask, HttpTaskRecord, ManagedTask, TargetProbe, TaskEngine, TaskStatus,
@@ -16,7 +17,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter};
 use tokio::{
     fs::{self, File, OpenOptions},
     io::{AsyncReadExt, AsyncWriteExt, BufWriter},
@@ -65,7 +65,7 @@ impl HttpSession {
 const PROBE_TTL: Duration = Duration::from_secs(120);
 
 /// Keep the server-selected name and size together across the conflict dialog.
-pub(crate) async fn probe_target(
+pub async fn probe_target(
     manager: &Manager,
     url: String,
     destination: Option<String>,
@@ -185,8 +185,8 @@ fn suggest_unique_name(dir: &Path, file_name: &str) -> String {
     format!("{stem} ({})", Uuid::new_v4().simple())
 }
 
-pub(crate) async fn create_download(
-    app: &AppHandle<impl tauri::Runtime>,
+pub async fn create_download(
+    app: &SharedEventSink,
     manager: &Manager,
     probe_id: String,
     connections: usize,
@@ -288,7 +288,7 @@ pub(crate) async fn create_download(
 /// Rebuild an HTTP task from its persisted record. Part-file lengths restore
 /// progress; only tasks that were still active resume transferring.
 pub(crate) async fn restore_task(
-    _app: &AppHandle<impl tauri::Runtime>,
+    _app: &SharedEventSink,
     manager: &Manager,
     record: &HttpTaskRecord,
 ) {
@@ -339,7 +339,7 @@ pub(crate) async fn restore_task(
 }
 
 pub(crate) fn spawn_download(
-    app: &AppHandle<impl tauri::Runtime>,
+    app: &SharedEventSink,
     manager: &Manager,
     id: &str,
     cancellation: CancellationToken,
@@ -347,7 +347,7 @@ pub(crate) fn spawn_download(
     let app = app.clone();
     let manager = manager.clone();
     let id = id.to_owned();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let transfer = match manager.tasks.tasks.read().await.get(&id) {
             Some(task) => task.transfer.clone(),
             None => return,
@@ -372,9 +372,7 @@ pub(crate) fn spawn_download(
                 })
             };
             if let Some(payload) = payload {
-                if let Err(emit_error) = app.emit("download-progress", payload) {
-                    tracing::debug!(task_id = %id, %emit_error, "发送下载失败事件失败");
-                }
+                app.emit(AppEvent::download_progress(payload));
             }
             lifecycle::persist_http(&manager).await;
         }
@@ -384,7 +382,7 @@ pub(crate) fn spawn_download(
 }
 
 async fn run_download(
-    app: &AppHandle<impl tauri::Runtime>,
+    app: &SharedEventSink,
     manager: &Manager,
     id: &str,
     cancellation: &CancellationToken,
@@ -482,7 +480,7 @@ enum TransferOutcome {
 
 #[allow(clippy::too_many_arguments)]
 async fn transfer_segments(
-    app: &AppHandle<impl tauri::Runtime>,
+    app: &SharedEventSink,
     manager: &Manager,
     id: &str,
     client: &reqwest::Client,
@@ -913,7 +911,7 @@ mod tests {
     #[tokio::test]
     async fn perf_completed_history_skips_part_scan() {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir().unwrap();
         let mut record = HttpTaskRecord {
@@ -929,7 +927,7 @@ mod tests {
         let start = Instant::now();
         for i in 0..20 {
             record.id = i.to_string();
-            restore_task(app.handle(), &manager, &record).await;
+            restore_task(&app, &manager, &record).await;
         }
         eprintln!("20 completed records: {:?}", start.elapsed());
         assert_eq!(
@@ -941,7 +939,7 @@ mod tests {
     #[tokio::test]
     async fn perf_single_probe_and_prompt_completion() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let dest = Some(dir.path().to_string_lossy().into_owned());
@@ -972,13 +970,10 @@ mod tests {
         });
         let probe = probe_target(&manager, url, dest).await?;
         assert!(!probe.exists);
-        let task =
-            create_download(app.handle(), &manager, probe.probe_id.clone(), 32, None).await?;
-        assert!(
-            create_download(app.handle(), &manager, probe.probe_id, 32, None)
-                .await
-                .is_err()
-        );
+        let task = create_download(&app, &manager, probe.probe_id.clone(), 32, None).await?;
+        assert!(create_download(&app, &manager, probe.probe_id, 32, None)
+            .await
+            .is_err());
         let (heads, first) = tokio::time::timeout(Duration::from_secs(3), server).await??;
         tokio::time::timeout(Duration::from_secs(3), async {
             while manager.tasks.tasks.read().await[&task.id].info.status != TaskStatus::Completed {
@@ -1003,7 +998,7 @@ mod tests {
     async fn perf_http_multisegment_preserves_order() -> anyhow::Result<()> {
         use super::*;
         use tokio::io::AsyncBufReadExt;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1043,7 +1038,7 @@ mod tests {
             Some(dir.path().to_string_lossy().into_owned()),
         )
         .await?;
-        let task = create_download(app.handle(), &manager, probe.probe_id, 4, None).await?;
+        let task = create_download(&app, &manager, probe.probe_id, 4, None).await?;
         tokio::time::timeout(Duration::from_secs(10), server).await???;
         tokio::time::timeout(Duration::from_secs(10), async {
             while !manager.tasks.tasks.read().await[&task.id]
@@ -1067,7 +1062,7 @@ mod tests {
     #[tokio::test]
     async fn batch_does_not_share_http_parts_for_the_same_target() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1086,8 +1081,8 @@ mod tests {
             );
         }
         let (a, b) = tokio::join!(
-            create_download(app.handle(), &manager, "one".into(), 1, None),
-            create_download(app.handle(), &manager, "two".into(), 1, None)
+            create_download(&app, &manager, "one".into(), 1, None),
+            create_download(&app, &manager, "two".into(), 1, None)
         );
         let tasks = manager.tasks.tasks.read().await;
         for task in tasks.values() {
@@ -1101,7 +1096,7 @@ mod tests {
     #[tokio::test]
     async fn prepared_download_rechecks_rename_conflicts() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("taken"), b"keep").await?;
@@ -1118,15 +1113,11 @@ mod tests {
                     validator: None,
                 },
             );
-            assert!(create_download(
-                app.handle(),
-                &manager,
-                id.into(),
-                1,
-                rename.map(String::from)
-            )
-            .await
-            .is_err());
+            assert!(
+                create_download(&app, &manager, id.into(), 1, rename.map(String::from))
+                    .await
+                    .is_err()
+            );
         }
         assert!(manager.tasks.tasks.read().await.is_empty());
         assert_eq!(fs::read(dir.path().join("taken")).await?, b"keep");
@@ -1203,7 +1194,7 @@ mod tests {
     #[tokio::test]
     async fn resume_restarts_when_server_file_changed() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let (url, version) = versioned_server().await?;
@@ -1221,10 +1212,10 @@ mod tests {
             // What the probe saw when the task was first created.
             validator: Some(ETAGS[0].into()),
         };
-        restore_task(app.handle(), &manager, &record).await;
+        restore_task(&app, &manager, &record).await;
         // The server swaps the file before the user clicks "resume".
         version.store(1, Ordering::Relaxed);
-        lifecycle::resume_download(app.handle(), &manager, "resumed").await?;
+        lifecycle::resume_download(&app, &manager, "resumed").await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let status = manager.tasks.tasks.read().await["resumed"].info.status;
@@ -1249,7 +1240,7 @@ mod tests {
     #[tokio::test]
     async fn resume_keeps_parts_when_validator_matches() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         let (url, _version) = versioned_server().await?;
@@ -1266,8 +1257,8 @@ mod tests {
             connections: 1,
             validator: Some(ETAGS[0].into()),
         };
-        restore_task(app.handle(), &manager, &record).await;
-        lifecycle::resume_download(app.handle(), &manager, "resumed").await?;
+        restore_task(&app, &manager, &record).await;
+        lifecycle::resume_download(&app, &manager, "resumed").await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if manager.tasks.tasks.read().await["resumed"]
@@ -1292,7 +1283,7 @@ mod tests {
     #[tokio::test]
     async fn resume_without_validator_uses_plain_range() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let dir = tempfile::tempdir()?;
         // A server that offers no validator at all and never checks If-Range.
@@ -1341,8 +1332,8 @@ mod tests {
             connections: 1,
             validator: None,
         };
-        restore_task(app.handle(), &manager, &record).await;
-        lifecycle::resume_download(app.handle(), &manager, "plain").await?;
+        restore_task(&app, &manager, &record).await;
+        lifecycle::resume_download(&app, &manager, "plain").await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if manager.tasks.tasks.read().await["plain"]
@@ -1366,10 +1357,10 @@ mod tests {
     #[tokio::test]
     async fn bandwidth_is_shared_between_workers_and_can_be_cancelled() -> anyhow::Result<()> {
         use super::*;
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let token = CancellationToken::new();
-        crate::tasks::scheduler::configure(app.handle(), &manager, 0, 16).await?;
+        crate::tasks::scheduler::configure(&app, &manager, 0, 16).await?;
         assert!(crate::tasks::scheduler::consume(&manager, 16384, &token).await?);
         let second = crate::tasks::scheduler::consume(&manager, 16384, &token);
         tokio::pin!(second);
@@ -1378,11 +1369,9 @@ mod tests {
             .is_err());
         token.cancel();
         assert!(!second.await?);
-        assert!(
-            crate::tasks::scheduler::configure(app.handle(), &manager, 0, 15)
-                .await
-                .is_err()
-        );
+        assert!(crate::tasks::scheduler::configure(&app, &manager, 0, 15)
+            .await
+            .is_err());
         Ok(())
     }
 
@@ -1390,10 +1379,10 @@ mod tests {
     async fn clearing_limit_releases_existing_waiters() -> anyhow::Result<()> {
         use super::*;
         use crate::tasks::scheduler::{configure, consume};
-        let app = tauri::test::mock_app();
+        let app = crate::noop_sink();
         let manager = Manager::default();
         let token = CancellationToken::new();
-        configure(app.handle(), &manager, 0, 16).await?;
+        configure(&app, &manager, 0, 16).await?;
         consume(&manager, 16384, &token).await?;
         let pending = consume(&manager, 16384, &token);
         tokio::pin!(pending);
@@ -1402,7 +1391,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        configure(app.handle(), &manager, 0, 0).await?;
+        configure(&app, &manager, 0, 0).await?;
         assert!(tokio::time::timeout(Duration::from_millis(200), &mut pending).await??);
         Ok(())
     }

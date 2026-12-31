@@ -22,7 +22,7 @@ pub(crate) fn same_target(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// lifecycle operations dispatch on this enum in one place. Each variant
 /// carries its own cancellation token so delete can stop the progress loop.
 #[derive(Clone)]
-pub(crate) enum TaskEngine {
+pub enum TaskEngine {
     Http {
         cancellation: CancellationToken,
         /// ETag or Last-Modified captured at probe time. Resumed part requests
@@ -44,8 +44,8 @@ impl TaskEngine {
     }
 }
 
-pub(crate) struct ManagedTask {
-    pub(crate) info: DownloadTask,
+pub struct ManagedTask {
+    pub info: DownloadTask,
     pub(crate) engine: TaskEngine,
     pub(crate) connections: usize,
     pub(crate) order: u64,
@@ -53,7 +53,7 @@ pub(crate) struct ManagedTask {
 }
 
 #[derive(Default)]
-pub(crate) struct TaskStore {
-    pub(crate) tasks: RwLock<HashMap<String, ManagedTask>>,
+pub struct TaskStore {
+    pub tasks: RwLock<HashMap<String, ManagedTask>>,
     pub(crate) saving_http: tokio::sync::Mutex<()>,
 }

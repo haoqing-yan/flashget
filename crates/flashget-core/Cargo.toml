@@ -1,0 +1,26 @@
+[package]
+name = "flashget-core"
+version = "0.3.0"
+description = "Core download engine for FlashGet (HTTP multi-connection & BitTorrent)"
+authors = ["FlashGet Contributors"]
+edition = "2021"
+
+[dev-dependencies]
+tempfile = "3"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros", "net"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "fmt"] }
+thiserror = "2"
+reqwest = { version = "0.12", features = ["stream", "rustls-tls"], default-features = false }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+dirs = "6"
+lava_torrent = "0.11"
+librqbit = { version = "8.1.1", default-features = false, features = ["rust-tls"] }

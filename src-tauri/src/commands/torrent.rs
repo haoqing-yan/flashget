@@ -1,4 +1,5 @@
-use crate::{app_state::Manager, engines::bt, tasks::TorrentMetadata};
+use crate::TauriEventSink;
+use flashget_core::{engines::bt, DownloadTask, Manager, TorrentMetadata};
 use tauri::State;
 
 #[tauri::command]
@@ -16,8 +17,9 @@ pub(crate) async fn create_torrent_download(
     destination: Option<String>,
     // Indices into `parse_torrent().files` the user ticked. `None` = all.
     only_files: Option<Vec<usize>>,
-) -> Result<crate::tasks::DownloadTask, String> {
-    bt::create_torrent_download(&app, &manager, path, destination, only_files)
+) -> Result<DownloadTask, String> {
+    let sink = TauriEventSink::shared(&app);
+    bt::create_torrent_download(&sink, &manager, path, destination, only_files)
         .await
         .map_err(|e| e.into_user_string("create_torrent_download"))
 }
@@ -28,8 +30,9 @@ pub(crate) async fn create_magnet_download(
     manager: State<'_, Manager>,
     magnet: String,
     destination: Option<String>,
-) -> Result<crate::tasks::DownloadTask, String> {
-    bt::create_magnet_download(&app, &manager, magnet, destination)
+) -> Result<DownloadTask, String> {
+    let sink = TauriEventSink::shared(&app);
+    bt::create_magnet_download(&sink, &manager, magnet, destination)
         .await
         .map_err(|e| e.into_user_string("create_magnet_download"))
 }

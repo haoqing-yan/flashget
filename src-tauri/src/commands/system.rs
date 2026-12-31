@@ -1,4 +1,4 @@
-use crate::{app_state::Manager, system::shutdown};
+use flashget_core::{system::shutdown, Manager};
 use tauri::State;
 
 #[tauri::command]

@@ -1,6 +1,7 @@
 use crate::{
     app_state::Manager,
     error::{AppError, AppResult},
+    events::{AppEvent, SharedEventSink},
     tasks::TaskStatus,
 };
 use std::{
@@ -8,7 +9,6 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter};
 
 const SHUTDOWN_DELAY_SECONDS: u64 = 30;
 
@@ -19,25 +19,22 @@ pub(crate) struct Shutdown {
     pub(crate) generation: AtomicU64,
 }
 
-pub(crate) fn get_shutdown_when_done(manager: &Manager) -> bool {
+pub fn get_shutdown_when_done(manager: &Manager) -> bool {
     manager.shutdown.when_done.load(Ordering::Relaxed)
 }
 
-pub(crate) fn set_shutdown_when_done(manager: &Manager, enabled: bool) {
+pub fn set_shutdown_when_done(manager: &Manager, enabled: bool) {
     manager.shutdown.when_done.store(enabled, Ordering::Relaxed);
     manager.shutdown.generation.fetch_add(1, Ordering::Relaxed);
     manager.shutdown.scheduled.store(false, Ordering::Relaxed);
 }
 
-pub(crate) fn cancel_pending_shutdown(manager: &Manager) {
+pub fn cancel_pending_shutdown(manager: &Manager) {
     manager.shutdown.generation.fetch_add(1, Ordering::Relaxed);
     manager.shutdown.scheduled.store(false, Ordering::Relaxed);
 }
 
-pub(crate) async fn schedule_shutdown_if_ready(
-    app: &AppHandle<impl tauri::Runtime>,
-    manager: &Manager,
-) {
+pub(crate) async fn schedule_shutdown_if_ready(sink: &SharedEventSink, manager: &Manager) {
     if !manager.shutdown.when_done.load(Ordering::Relaxed)
         || manager.bt.resolving.try_write().is_err()
     {
@@ -62,12 +59,10 @@ pub(crate) async fn schedule_shutdown_if_ready(
     }
 
     let generation = manager.shutdown.generation.load(Ordering::Relaxed);
-    let app = app.clone();
+    let sink = sink.clone();
     let manager = manager.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = app.emit("shutdown-scheduled", SHUTDOWN_DELAY_SECONDS) {
-            tracing::warn!(%error, "发送关机计划事件失败");
-        }
+    tokio::spawn(async move {
+        sink.emit(AppEvent::ShutdownScheduled(SHUTDOWN_DELAY_SECONDS));
         tokio::time::sleep(Duration::from_secs(SHUTDOWN_DELAY_SECONDS)).await;
 
         let still_ready = manager.shutdown.when_done.load(Ordering::Relaxed)
@@ -88,9 +83,7 @@ pub(crate) async fn schedule_shutdown_if_ready(
         if let Err(error) = request_system_shutdown() {
             manager.shutdown.scheduled.store(false, Ordering::Relaxed);
             error.log("schedule_shutdown");
-            if let Err(emit_error) = app.emit("shutdown-error", error.to_string()) {
-                tracing::warn!(%emit_error, "发送关机失败事件失败");
-            }
+            sink.emit(AppEvent::ShutdownError(error.to_string()));
         }
     });
 }
