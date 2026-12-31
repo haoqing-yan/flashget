@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "闪载",
         "width": 1080,
         "height": 720,
@@ -36,9 +37,25 @@
     ],
     "category": "Utility",
     "shortDescription": "高速跨平台下载工具",
+    "fileAssociations": [
+      {
+        "ext": ["torrent"],
+        "name": "BitTorrent 种子文件",
+        "description": "FlashGet BitTorrent 种子文件",
+        "mimeType": "application/x-bittorrent",
+        "role": "Viewer"
+      }
+    ],
     "windows": {
       "nsis": {
         "installerHooks": "./installer-hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["magnet"]
       }
     }
   }

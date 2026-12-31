@@ -2,7 +2,7 @@ use crate::TauriEventSink;
 use flashget_core::{
     engines::http,
     tasks::{lifecycle, scheduler},
-    AppEvent, DownloadTask, Manager, TargetProbe,
+    DownloadTask, Manager, TargetProbe,
 };
 use tauri::{AppHandle, State};
 
@@ -49,14 +49,9 @@ pub(crate) async fn pause_download(
     id: String,
 ) -> Result<(), String> {
     let sink = TauriEventSink::shared(&app);
-    lifecycle::pause_download(&manager, &id)
+    lifecycle::pause_download_with_events(&sink, &manager, &id)
         .await
-        .map_err(|e| e.into_user_string("pause_download"))?;
-    if let Some(task) = manager.tasks.tasks.read().await.get(&id) {
-        sink.emit(AppEvent::download_progress(task.info.clone()));
-    }
-    scheduler::dispatch(&sink, &manager).await;
-    Ok(())
+        .map_err(|e| e.into_user_string("pause_download"))
 }
 
 #[tauri::command]
@@ -78,11 +73,9 @@ pub(crate) async fn delete_download(
     id: String,
 ) -> Result<(), String> {
     let sink = TauriEventSink::shared(&app);
-    lifecycle::delete_download(&manager, &id)
+    lifecycle::delete_download_with_events(&sink, &manager, &id)
         .await
-        .map_err(|e| e.into_user_string("delete_download"))?;
-    scheduler::dispatch(&sink, &manager).await;
-    Ok(())
+        .map_err(|e| e.into_user_string("delete_download"))
 }
 
 #[tauri::command]
