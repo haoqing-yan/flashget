@@ -9,9 +9,79 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Verify version and run tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check tag matches all package versions
+        shell: bash
+        run: |
+          node -e '
+          const fs = require("fs");
+          const { execSync } = require("child_process");
+          const tag = process.env.GITHUB_REF_NAME;
+          if (!/^v\d+\.\d+\.\d+/.test(tag)) throw new Error("Unexpected tag: " + tag);
+          const expected = tag.slice(1);
+          const readJson = (p) => JSON.parse(fs.readFileSync(p, "utf8")).version;
+          const readCargo = (p) => {
+            const section = fs.readFileSync(p, "utf8").split(/^\[package\]/m)[1] || "";
+            const m = section.match(/^version\s*=\s*"([^"]+)"/m);
+            return m ? m[1] : null;
+          };
+          const checks = [
+            ["src-tauri/tauri.conf.json", readJson],
+            ["package.json", readJson],
+          ];
+          const cargoFiles = execSync("git ls-files \"*Cargo.toml\"", { encoding: "utf8" })
+            .trim().split(/\r?\n/).filter(Boolean);
+          for (const file of cargoFiles) {
+            const version = readCargo(file);
+            if (version !== null) checks.push([file, readCargo]);
+          }
+          let ok = true;
+          for (const [path, read] of checks) {
+            const actual = read(path);
+            console.log(`${path}: ${actual}`);
+            if (actual !== expected) {
+              console.error(`Version mismatch in ${path}: expected ${expected}, got ${actual}`);
+              ok = false;
+            }
+          }
+          if (checks.filter(([p]) => p.endsWith("Cargo.toml")).length < 3) {
+            console.error("Expected at least three package Cargo.toml manifests");
+            ok = false;
+          }
+          if (!ok) process.exit(1);
+          console.log(`All versions match tag ${tag}`);
+          '
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Frontend tests
+        run: npm test
+
+      - name: Rust tests
+        run: cargo test -p flashget-core --locked
+
   build:
     name: Build ${{ matrix.name }} (Tauri)
+    needs: [verify]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -50,17 +120,26 @@ jobs:
       - name: Build installer
         run: npm run tauri build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
+      - name: Stage portable Windows executable
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          cp "target/${{ matrix.target }}/release/flashget.exe" "flashget-${{ github.ref_name }}-windows-x64-portable.exe"
+
       - name: Upload installer
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.asset-path }}
+          path: |
+            ${{ matrix.asset-path }}
+            flashget-${{ github.ref_name }}-windows-x64-portable.exe
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: [build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Download installers
@@ -68,6 +147,18 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        working-directory: release-assets
+        run: |
+          : > SHA256SUMS.txt
+          for file in *; do
+            [ -f "$file" ] || continue
+            [ "$file" = "SHA256SUMS.txt" ] && continue
+            sha256sum "$file" >> SHA256SUMS.txt
+          done
+          cat SHA256SUMS.txt
 
       - name: Create release
         uses: softprops/action-gh-release@v3

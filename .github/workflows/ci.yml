@@ -17,6 +17,7 @@ jobs:
   frontend:
     name: Frontend (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -26,7 +27,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Install
@@ -41,6 +42,7 @@ jobs:
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +66,7 @@ jobs:
       # Tauri's build script needs the frontend dist/ to embed.
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Install frontend dependencies
@@ -77,29 +79,24 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --locked --all-targets -- -D warnings 2>&1 | tee clippy.log
 
       - name: Test
+        shell: bash
         # Run flashget-core unit tests directly without Tauri runtime overhead.
-        uses: actions/github-script@v7
+        run: |
+          set -o pipefail
+          cargo test -p flashget-core --locked -- --nocapture 2>&1 | tee cargo-test.log
+
+      - name: Upload raw Rust logs
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
-          script: |
-            const { execSync } = require("child_process");
-            let status = 0, out = "";
-            try {
-              out = execSync("cargo test -p flashget-core --locked", {
-                encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
-              });
-            } catch (error) {
-              status = error.status ?? 1;
-              out = String(error.stdout ?? "") + String(error.stderr ?? "");
-            }
-            const lines = out.split(/\r?\n/);
-            const keep = lines.filter(l => /^(error|.*panicked at|.*FAILED|failures:|test result:|---- .* stdout ----|\s+--> |\s*= note:|.*assertion|.*left:|.*right:|.*STATUS_)/.test(l));
-            const shown = (keep.length ? keep : lines.slice(-40)).slice(0, 60).join("\n");
-            if (status !== 0) {
-              core.error(`cargo test exited ${status}\n${shown}`, { file: "src-tauri/Cargo.toml" });
-              core.setFailed(`Rust tests failed (exit ${status})`);
-            } else {
-              core.info(shown);
-            }
+          name: rust-logs-${{ matrix.os }}
+          path: |
+            clippy.log
+            cargo-test.log
+          if-no-files-found: ignore
