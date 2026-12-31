@@ -1,0 +1,25 @@
+[package]
+name = "flashget-native"
+version = "0.3.0"
+description = "闪载 (FlashGet) — 纯 Rust 原生桌面下载器"
+authors = ["FlashGet Contributors"]
+edition = "2021"
+
+[[bin]]
+name = "flashget-native"
+path = "src/main.rs"
+
+[dependencies]
+flashget-core = { path = "../../crates/flashget-core" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.31"
+rfd = "0.16"
+open = "5"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+dirs = "6"
+
+[build-dependencies]
+embed-resource = "3"

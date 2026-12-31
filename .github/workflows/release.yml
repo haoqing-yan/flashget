@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.name }}
+    name: Build ${{ matrix.name }} (Tauri)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -21,13 +21,13 @@ jobs:
             target: aarch64-apple-darwin
             bundles: dmg
             artifact: flashget-macos
-            asset-path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            asset-path: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - name: Windows (x64)
             os: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
             artifact: flashget-windows
-            asset-path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            asset-path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
 
     steps:
       - name: Check out source
@@ -59,7 +59,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build]
     runs-on: ubuntu-latest
 
     steps:
