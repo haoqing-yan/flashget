@@ -1,8 +1,12 @@
 node_modules
 dist
+/target
 src-tauri/target
 releases/
 .DS_Store
 *.part.*
 .workbuddy/
 src-tauri/gen/schemas/
+.ua/
+*.miora
+experimental/*/target
