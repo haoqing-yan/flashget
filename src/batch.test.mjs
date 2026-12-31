@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { splitLinks, createIntake } from './batch.ts';
+import { splitLinks, createIntake, parseDropInput, normalizeFilePath } from './batch.ts';
 
 const first = 'magnet:?xt=urn:btih:1111111111111111111111111111111111111111';
 const second = 'magnet:?xt=urn:btih:2222222222222222222222222222222222222222';
@@ -53,3 +53,20 @@ for (const kind of ['torrent', 'http']) {
     assert.deepEqual(starts, [0, 1, 2, 3, 4]);
   });
 }
+
+test('dragged .torrent files, file:// URIs and links are parsed into intake items', () => {
+  assert.equal(normalizeFilePath('file:///C:/Users/me/a%20b.torrent'), 'C:/Users/me/a b.torrent');
+  assert.equal(normalizeFilePath('D:\\dl\\c.torrent'), 'D:/dl/c.torrent');
+
+  const items = parseDropInput(
+    `${first}\nfile:///C:/Users/me/a%20b.torrent\n${http}\nD:\\dl\\c.torrent\nnot-a-link`,
+    ['D:\\dl\\c.torrent', 'D:\\dl\\ignored.txt', 'file:///C:/Users/me/a%20b.torrent'],
+  );
+  assert.deepEqual(items, [
+    { source: 'D:/dl/c.torrent', line: 1, kind: 'torrent' },
+    { source: 'C:/Users/me/a b.torrent', line: 2, kind: 'torrent' },
+    { source: first, line: 3, kind: 'magnet' },
+    { source: http, line: 4, kind: 'http' },
+  ]);
+  assert.deepEqual(parseDropInput('', []), []);
+});

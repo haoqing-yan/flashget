@@ -1,19 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { downloadClient, inTauri, toErrorMessage } from "../api/downloadClient";
+import { applyProgressEvents, sortTasks, type SpeedState } from "../format";
 import type { DownloadTask, ProgressPayload } from "../types";
 import { filterTasks, summarize, type Preferences, type TaskFilter } from "../tasks";
 
-function mergeTask(current: DownloadTask[], payload: ProgressPayload): DownloadTask[] {
-  if (current.some((task) => task.id === payload.id)) {
-    return current.map((task) => (task.id === payload.id ? payload : task));
-  }
-  // A small transfer can finish before createDownload returns over IPC.
-  return payload.bt
-    ? [payload, ...current.filter((task) => task.bt?.infoHash !== payload.bt?.infoHash)]
-    : [payload, ...current];
-}
+const PROGRESS_INTERVAL_MS = 500; // ≤ 2 progress flushes per second
 
-export function useDownloads(initial: Preferences) {
+export function useDownloads(initial: Preferences, onError?: (message: string) => void) {
   const [query, setQuery] = useState("");
   const [ready, setReady] = useState(!inTauri);
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
@@ -27,6 +20,16 @@ export function useDownloads(initial: Preferences) {
   const [savingLimit, setSavingLimit] = useState(false);
   const [limitError, setLimitError] = useState("");
 
+  const tasksRef = useRef<DownloadTask[]>([]);
+  const tombstonesRef = useRef<Set<string>>(new Set());
+  const speedStatesRef = useRef<Map<string, SpeedState>>(new Map());
+
+  const commitTasks = useCallback((next: readonly DownloadTask[]) => {
+    const sorted = sortTasks(next);
+    tasksRef.current = sorted;
+    setTasks(sorted);
+  }, []);
+
   useEffect(() => {
     if (!inTauri) return;
     let disposed = false;
@@ -39,27 +42,56 @@ export function useDownloads(initial: Preferences) {
     }).catch((error) => {
       if (!disposed) setLimitError(toErrorMessage(error));
     });
-    downloadClient.getShutdownWhenDone().then(setShutdownWhenDone).catch((error) => console.warn(toErrorMessage(error)));
+    downloadClient.getShutdownWhenDone()
+      .then((enabled) => { if (!disposed) setShutdownWhenDone(enabled); })
+      .catch((error) => {
+        if (!disposed) onError?.(`读取关机设置失败：${toErrorMessage(error)}`);
+      });
 
     let stopProgress: (() => void) | undefined;
     let stopShutdown: (() => void) | undefined;
     let stopShutdownError: (() => void) | undefined;
     let stopFirewall: (() => void) | undefined;
 
+    // Coalesce bursts of progress events into at most 2 state updates per second.
+    const pending = new Map<string, ProgressPayload>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastFlush = 0;
+    const flush = () => {
+      flushTimer = null;
+      if (disposed || pending.size === 0) return;
+      const batch = [...pending.values()];
+      pending.clear();
+      lastFlush = Date.now();
+      const result = applyProgressEvents(
+        tasksRef.current,
+        batch,
+        tombstonesRef.current,
+        speedStatesRef.current,
+        lastFlush,
+      );
+      speedStatesRef.current = result.speedStates;
+      commitTasks(result.tasks);
+    };
+
     downloadClient.onProgress((payload: ProgressPayload) => {
-      if (disposed) return;
-      setTasks((current) => mergeTask(current, payload));
+      if (disposed || tombstonesRef.current.has(payload.id)) return;
+      pending.set(payload.id, payload);
+      if (flushTimer != null) return;
+      const delay = Math.max(0, PROGRESS_INTERVAL_MS - (Date.now() - lastFlush));
+      flushTimer = setTimeout(flush, delay);
     }).then((stop) => {
+      if (disposed) { stop(); return; }
       stopProgress = stop;
-      if (disposed) return stop();
       return downloadClient.configure(initial.max, initial.kib).then(() => {
         if (disposed) return [];
         return downloadClient.listTasks();
       }).then((saved) => {
         if (!disposed) {
-          setTasks((current) => [
-            ...current,
-            ...saved.filter((task) => !current.some((c) => c.id === task.id)),
+          const existing = new Set(tasksRef.current.map((task) => task.id));
+          commitTasks([
+            ...tasksRef.current,
+            ...saved.filter((task) => !existing.has(task.id) && !tombstonesRef.current.has(task.id)),
           ]);
         }
       });
@@ -68,26 +100,40 @@ export function useDownloads(initial: Preferences) {
     }).finally(() => { if (!disposed) setReady(true); });
 
     downloadClient.onShutdownScheduled((seconds) => {
-      setShutdownNotice(`所有任务已完成，将在 ${seconds} 秒后关闭计算机。关闭下方开关可取消。`);
-    }).then((stop) => { stopShutdown = stop; });
+      if (!disposed) setShutdownNotice(`所有任务已完成，将在 ${seconds} 秒后关闭计算机。关闭下方开关可取消。`);
+    }).then((stop) => {
+      if (disposed) stop();
+      else stopShutdown = stop;
+    });
     downloadClient.onShutdownError((message) => {
-      setShutdownNotice(message);
-    }).then((stop) => { stopShutdownError = stop; });
+      if (!disposed) setShutdownNotice(message);
+    }).then((stop) => {
+      if (disposed) stop();
+      else stopShutdownError = stop;
+    });
     downloadClient.onFirewallWarning((message) => {
-      setFirewallWarning(message);
-    }).then((stop) => { stopFirewall = stop; });
+      if (!disposed) setFirewallWarning(message);
+    }).then((stop) => {
+      if (disposed) stop();
+      else stopFirewall = stop;
+    });
 
     return () => {
       disposed = true;
+      if (flushTimer != null) clearTimeout(flushTimer);
+      pending.clear();
       stopProgress?.();
       stopShutdown?.();
       stopShutdownError?.();
       stopFirewall?.();
     };
-  }, [initial]);
+  }, [initial, onError, commitTasks]);
 
   const stats = useMemo(() => summarize(tasks), [tasks]);
-  const visibleTasks = useMemo(() => filterTasks(tasks, taskFilter, query, ready), [taskFilter, tasks, query, ready]);
+  const visibleTasks = useMemo(
+    () => sortTasks(filterTasks(tasks, taskFilter, query, ready)),
+    [taskFilter, tasks, query, ready],
+  );
 
   const createHttpTask = useCallback(
     async (probeId: string, connections: number, fileNameOverride: string | null = null) => {
@@ -96,36 +142,38 @@ export function useDownloads(initial: Preferences) {
         connections,
         fileNameOverride,
       });
-      setTasks((current) => current.some((item) => item.id === task.id) ? current : [task, ...current]);
+      if (!tombstonesRef.current.has(task.id)) {
+        commitTasks(tasksRef.current.some((item) => item.id === task.id) ? tasksRef.current : [task, ...tasksRef.current]);
+      }
       return task;
     },
-    [],
+    [commitTasks],
   );
 
   const createBtTask = useCallback(
     async (path: string, destination: string, onlyFiles?: number[] | null) => {
       const task = await downloadClient.createTorrentDownload({ path, destination, onlyFiles });
-      setTasks((current) =>
-        current.some((item) => item.id === task.id)
-          ? current
-          : [task, ...current.filter((item) => item.bt?.infoHash !== task.bt?.infoHash)],
-      );
+      if (!tombstonesRef.current.has(task.id)) {
+        commitTasks(tasksRef.current.some((item) => item.id === task.id)
+          ? tasksRef.current
+          : [task, ...tasksRef.current.filter((item) => item.bt?.infoHash !== task.bt?.infoHash)]);
+      }
       return task;
     },
-    [],
+    [commitTasks],
   );
 
   const createMagnetTask = useCallback(
     async (magnet: string, destination: string) => {
       const task = await downloadClient.createMagnetDownload({ magnet, destination });
-      setTasks((current) =>
-        current.some((item) => item.id === task.id)
-          ? current
-          : [task, ...current.filter((item) => item.bt?.infoHash !== task.bt?.infoHash)],
-      );
+      if (!tombstonesRef.current.has(task.id)) {
+        commitTasks(tasksRef.current.some((item) => item.id === task.id)
+          ? tasksRef.current
+          : [task, ...tasksRef.current.filter((item) => item.bt?.infoHash !== task.bt?.infoHash)]);
+      }
       return task;
     },
-    [],
+    [commitTasks],
   );
 
   const control = useCallback(
@@ -137,9 +185,18 @@ export function useDownloads(initial: Preferences) {
   );
 
   const remove = useCallback(async (id: string) => {
-    await downloadClient.remove(id);
-    setTasks((current) => current.filter((task) => task.id !== id));
-  }, []);
+    const previous = tasksRef.current;
+    tombstonesRef.current.add(id); // Block late progress events immediately.
+    speedStatesRef.current.delete(id);
+    commitTasks(previous.filter((task) => task.id !== id));
+    try {
+      await downloadClient.remove(id);
+    } catch (error) {
+      tombstonesRef.current.delete(id);
+      commitTasks(previous);
+      throw error;
+    }
+  }, [commitTasks]);
 
   const saveUploadLimit = useCallback(async (draft: string) => {
     const kib = Number(draft);
@@ -166,6 +223,9 @@ export function useDownloads(initial: Preferences) {
     if (!enabled) setShutdownNotice("");
   }, [shutdownWhenDone]);
 
+  const dismissShutdownNotice = useCallback(() => setShutdownNotice(""), []);
+  const dismissFirewallWarning = useCallback(() => setFirewallWarning(""), []);
+
   return {
     ready, query, setQuery,
     tasks,
@@ -175,9 +235,9 @@ export function useDownloads(initial: Preferences) {
     setTaskFilter,
     shutdownWhenDone,
     shutdownNotice,
-    dismissShutdownNotice: () => setShutdownNotice(""),
+    dismissShutdownNotice,
     firewallWarning,
-    dismissFirewallWarning: () => setFirewallWarning(""),
+    dismissFirewallWarning,
     restoreError,
     limit,
     limitDraft,

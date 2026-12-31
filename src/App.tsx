@@ -1,13 +1,13 @@
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FileArchive, FolderOpen, Plus, Power, X } from "lucide-react";
 import { downloadClient, inTauri, toErrorMessage } from "./api/downloadClient";
 import { canControl, loadPreferences, prefsKey, runBatch, sourceLink, type Control, type Preferences } from './tasks';
 import { Settings2, Search, Pause, Play } from 'lucide-react';
 import { DownloadSettings } from './components/DownloadSettings';
-import { splitLinks } from "./batch";
+import { parseDropInput, splitLinks, type SourceItem } from "./batch";
 import { useIntake } from "./hooks/useIntake";
-import { AddTaskDialog } from "./components/AddTaskDialog";
+import { AddTaskDialog, type ProbePreview } from "./components/AddTaskDialog";
 import { Sidebar } from "./components/Sidebar";
 import { TaskList } from "./components/TaskList";
 import { ToastStack } from "./components/ToastStack";
@@ -17,56 +17,73 @@ import { ConflictDialog } from "./components/ConflictDialog";
 import { TorrentFilesDialog } from "./components/TorrentFilesDialog";
 import type { DownloadTask } from "./types";
 
+function hasFilePayload(dt: DataTransfer | null): boolean {
+  return !!dt && (Array.from(dt.types).includes("Files") || Array.from(dt.types).includes("text/uri-list"));
+}
+
 function App() {
   const [initial] = useState(loadPreferences);
   const [prefs, setPrefs] = useState(initial);
   const [settings, setSettings] = useState(false);
   const [batch, setBatch] = useState<Control | null>(null);
-  const d = useDownloads(initial);
   const { toasts, showError, showInfo, dismiss } = useToasts();
+  const d = useDownloads(initial, showError);
   const [showDialog, setShowDialog] = useState(false);
   const [url, setUrl] = useState("");
   const [destination, setDestination] = useState(initial.destination);
   const [connections, setConnections] = useState(initial.connections);
+  const [dragOver, setDragOver] = useState(false);
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
-  function remember(next: Preferences) {
+  const remember = useCallback((next: Preferences) => {
     setPrefs(next);
     setDestination(next.destination);
     setConnections(next.connections);
     try { localStorage.setItem(prefsKey, JSON.stringify(next)); }
     catch { showError('设置已应用，但无法保存到本机'); }
-  }
+  }, [showError]);
 
-  async function applySettings(next: Preferences) {
+  const applySettings = useCallback(async (next: Preferences) => {
     if (inTauri) await downloadClient.configure(next.max, next.kib);
     remember(next);
     setSettings(false);
-  }
+  }, [remember]);
 
-  async function runVisible(action: Control) {
+  const runVisible = useCallback(async (action: Control) => {
     setBatch(action);
     try {
       const { succeeded, failed } = await runBatch(d.visibleTasks, action, d.control);
       if (failed) showError(`已处理 ${succeeded} 项，${failed} 项操作失败`);
       else showInfo(`已${action === 'pause' ? '暂停' : '提交继续或重试'} ${succeeded} 项任务`);
     } finally { setBatch(null); }
-  }
+  }, [d.visibleTasks, d.control, showError, showInfo]);
 
-  async function quickAction(task: DownloadTask, action: 'open' | 'folder' | 'copy' | 'prioritize') {
+  const quickAction = useCallback(async (task: DownloadTask, action: 'open' | 'folder' | 'copy' | 'prioritize' | 'copyError' | 'log') => {
     try {
       if (action === 'copy') {
         await navigator.clipboard.writeText(sourceLink(task));
         showInfo(task.bt ? '已复制磁力链接' : '已复制下载链接');
+      } else if (action === 'copyError') {
+        if (!task.error) { showInfo('该任务没有错误信息'); return; }
+        await navigator.clipboard.writeText(task.error);
+        showInfo('已复制错误信息');
+      } else if (action === 'log') {
+        await downloadClient.openLogFile();
       } else if (action === 'prioritize') {
         await downloadClient.prioritize(task.id);
         showInfo('已安排在下一个空闲名额下载');
       } else await downloadClient.openTarget(task.id, action === 'folder');
     } catch (error) { showError(toErrorMessage(error)); }
-  }
+  }, [showError, showInfo]);
   const [parsingTorrent, setParsingTorrent] = useState(false);
-  const intake = useIntake(d, showError);
 
-  async function chooseDirectory(): Promise<string | null> {
+  const intakeActions = useMemo(
+    () => ({ createMagnetTask: d.createMagnetTask, createHttpTask: d.createHttpTask, createBtTask: d.createBtTask }),
+    [d.createMagnetTask, d.createHttpTask, d.createBtTask],
+  );
+  const intake = useIntake(intakeActions, showError);
+
+  const chooseDirectory = useCallback(async (): Promise<string | null> => {
     if (!inTauri) {
       showInfo("请在 Tauri 桌面应用中选择下载目录。");
       return null;
@@ -74,17 +91,50 @@ function App() {
     const path = await open({ title: "选择下载目录", multiple: false, directory: true });
     if (!path) return null;
     return Array.isArray(path) ? path[0] ?? null : path;
-  }
+  }, [showInfo]);
 
-  async function pickDownloadDirectory() {
+  useEffect(() => {
+    if (!inTauri) return;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    downloadClient.onLaunchArgs(async (args) => {
+      const items = parseDropInput(args.join("\n"));
+      if (!items.length || disposed) return;
+      let dir = prefs.destination.trim();
+      if (!dir || items.some(item => item.kind === "torrent")) {
+        const chosen = await chooseDirectory();
+        if (!chosen || disposed) return;
+        dir = chosen;
+      }
+      intake.submit(items, dir, connections);
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else stop = unlisten;
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [prefs.destination, connections, chooseDirectory, intake.submit]);
+
+  const pickDownloadDirectory = useCallback(async () => {
     const path = await chooseDirectory();
     if (path) {
       if (showDialog) setDestination(path);
       else remember({ ...prefs, destination: path });
     }
-  }
+  }, [chooseDirectory, showDialog, remember, prefs]);
 
-  async function createTask(event: React.FormEvent) {
+  const probePreview = useCallback(async (link: string, dir: string): Promise<ProbePreview> => {
+    const probe = await downloadClient.probeTarget(link, dir.trim() || null);
+    return {
+      fileName: probe.fileName,
+      size: probe.totalSize ?? probe.size ?? null,
+      exists: probe.exists,
+    };
+  }, []);
+
+  const createTask = useCallback(async (event: React.FormEvent) => {
     event.preventDefault();
     const items = splitLinks(url);
     if (!items.length) return;
@@ -100,6 +150,10 @@ function App() {
         target = selected;
         setDestination(target);
       }
+      // Pre-check the target before submitting a single HTTP link.
+      if (items.length === 1 && items[0].kind === "http") {
+        await downloadClient.probeTarget(items[0].source, target || null);
+      }
       remember({ ...prefs, destination: target, connections });
       intake.submit(items, target, connections);
       setUrl("");
@@ -107,9 +161,9 @@ function App() {
     } catch (error) {
       showError(toErrorMessage(error));
     }
-  }
+  }, [url, destination, chooseDirectory, remember, prefs, connections, intake.submit, showError, showInfo]);
 
-  async function chooseTorrent() {
+  const chooseTorrent = useCallback(async () => {
     if (!inTauri) {
       showInfo("请在 Tauri 桌面应用中选择种子文件。");
       return;
@@ -137,9 +191,9 @@ function App() {
     } finally {
       setParsingTorrent(false);
     }
-  }
+  }, [destination, remember, prefs, connections, intake.submit, showError, showInfo]);
 
-  async function deleteTask(task: DownloadTask) {
+  const deleteTask = useCallback(async (task: DownloadTask) => {
     const confirmed = window.confirm(`确定删除任务“${task.fileName}”吗？\n已下载的文件不会被删除。`);
     if (!confirmed) return;
     try {
@@ -147,18 +201,109 @@ function App() {
     } catch (error) {
       showError(toErrorMessage(error));
     }
-  }
+  }, [d.remove, showError]);
 
-  async function control(id: string, action: "pause" | "resume") {
+  const control = useCallback(async (id: string, action: "pause" | "resume") => {
     try {
       await d.control(id, action);
     } catch (error) {
       showError(toErrorMessage(error));
     }
-  }
+  }, [d.control, showError]);
+
+  const importDropped = useCallback(async (items: SourceItem[]) => {
+    if (!inTauri) {
+      showInfo("请在 Tauri 桌面应用中导入任务。");
+      return;
+    }
+    let target = destination.trim();
+    if (!target && items.some(item => item.kind === "magnet")) {
+      const selected = await chooseDirectory();
+      if (!selected) return;
+      target = selected;
+      setDestination(target);
+      remember({ ...prefs, destination: target, connections });
+    }
+    intake.submit(items, target, connections);
+    showInfo(`已导入 ${items.length} 项任务`);
+  }, [destination, chooseDirectory, remember, prefs, connections, intake.submit, showInfo]);
+
+  const modalOpen = settings || showDialog || !!intake.conflict || !!intake.choice;
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "f") {
+        event.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      } else if (key === "v" && !modalOpen) {
+        const el = document.activeElement as HTMLElement | null;
+        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
+        event.preventDefault();
+        navigator.clipboard.readText().then((text) => {
+          if (text.trim()) {
+            setUrl(text);
+            setShowDialog(true);
+          } else showInfo("剪贴板为空");
+        }).catch(() => showError("无法读取剪贴板，请手动粘贴"));
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [modalOpen, showError, showInfo]);
+
+  useEffect(() => {
+    let depth = 0;
+    function onDragEnter(event: DragEvent) {
+      if (!hasFilePayload(event.dataTransfer)) return;
+      event.preventDefault();
+      depth++;
+      setDragOver(true);
+    }
+    function onDragOver(event: DragEvent) {
+      if (!hasFilePayload(event.dataTransfer)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    }
+    function onDragLeave(event: DragEvent) {
+      if (!hasFilePayload(event.dataTransfer)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setDragOver(false);
+    }
+    function onDrop(event: DragEvent) {
+      depth = 0;
+      setDragOver(false);
+      const dt = event.dataTransfer;
+      if (!hasFilePayload(dt)) return;
+      event.preventDefault();
+      const paths = Array.from(dt?.files ?? [])
+        .map((file) => (file as File & { path?: string }).path ?? "")
+        .filter(Boolean);
+      const uriList = dt?.getData("text/uri-list") ?? "";
+      const plain = dt?.getData("text/plain") ?? "";
+      const items = parseDropInput([plain, uriList].filter(Boolean).join("\n"), [...paths, uriList]);
+      if (!items.length) {
+        showInfo("未识别到 .torrent 文件或下载链接");
+        return;
+      }
+      void importDropped(items);
+    }
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [importDropped, showInfo]);
 
   return (
-    <main className="shell">
+    <main className={`shell ${dragOver ? "drag-over" : ""}`}>
       <Sidebar
         tasksCount={d.tasks.length}
         stats={d.stats}
@@ -209,7 +354,7 @@ function App() {
           <div className="shutdown-notice" role="alert">
             <Power size={16} />
             <span>{d.firewallWarning}</span>
-            <button onClick={d.dismissFirewallWarning}><X size={15} /></button>
+            <button onClick={d.dismissFirewallWarning} aria-label="关闭防火墙提示"><X size={15} /></button>
           </div>
         )}
         {destination && (
@@ -219,15 +364,15 @@ function App() {
           </div>
         )}
         {d.shutdownNotice && (
-          <div className="shutdown-notice">
+          <div className="shutdown-notice" role="status">
             <Power size={16} />
             <span>{d.shutdownNotice}</span>
-            <button onClick={d.dismissShutdownNotice}><X size={15} /></button>
+            <button onClick={d.dismissShutdownNotice} aria-label="关闭关机提示"><X size={15} /></button>
           </div>
         )}
 
         <div className="task-tools">
-          <label className="search-box"><Search size={17}/><input type="search" aria-label="搜索任务" placeholder="搜索名称、链接或目录" value={d.query} onChange={e => d.setQuery(e.target.value)}/><small>{d.visibleTasks.length} 项</small></label>
+          <label className="search-box"><Search size={17}/><input ref={searchRef} type="search" aria-label="搜索任务" placeholder="搜索名称、链接或目录（Ctrl+F）" value={d.query} onChange={e => d.setQuery(e.target.value)}/><small>{d.visibleTasks.length} 项</small></label>
           <button className="secondary" disabled={!!batch || !d.visibleTasks.some(t => canControl(t, 'pause'))} onClick={() => runVisible('pause')}><Pause size={15}/>{batch === 'pause' ? '暂停中…' : '暂停当前列表'}</button>
           <button className="secondary" disabled={!!batch || !d.visibleTasks.some(t => canControl(t, 'resume'))} onClick={() => runVisible('resume')}><Play size={15}/>{batch === 'resume' ? '处理中…' : '继续 / 重试列表'}</button>
         </div>
@@ -255,6 +400,7 @@ function App() {
           onPickDirectory={pickDownloadDirectory}
           onSubmit={createTask}
           onClose={() => { setDestination(prefs.destination); setConnections(prefs.connections); setShowDialog(false); }}
+          onProbe={probePreview}
         />
       )}
       {intake.conflict && (

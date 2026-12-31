@@ -173,6 +173,9 @@ button:disabled { opacity: .55; cursor: default; }
 @media (min-width: 951px) and (max-width: 1120px) { .content { padding-inline: 24px; } .header-actions button { padding: 10px 12px; font-size: 14px; } }
 .bt-hint, .settings-help { margin: 8px 0 0; color: #87520e; font-size: 12px; line-height: 1.6; }
 .settings-help { color: #576880; margin-top: -10px; }
+.probe-preview { margin: -8px 0 0; padding: 8px 11px; border-radius: 9px; background: #edf2f9; color: #526076; font-size: 12px; overflow-wrap: anywhere; }
+.probe-preview.probe-error { background: #fff0f0; color: #9a2e2e; }
+.shell.drag-over { outline: 3px dashed #3972f6; outline-offset: -6px; background: #eef4ff; }
 .setting-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .settings .error { color: #b53737; font-size: 12px; }
 .backdrop { z-index: 10; }

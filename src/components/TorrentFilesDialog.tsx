@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { ListChecks, X } from "lucide-react";
 import { formatBytes } from "../format";
+import { useDialogA11y } from "../hooks/useDialogA11y";
 import type { TorrentFile } from "../types";
 
 interface TorrentFilesDialogProps {
@@ -16,6 +17,7 @@ interface TorrentFilesDialogProps {
  * when cancelled.
  */
 export function TorrentFilesDialog({ name, files, onPick }: TorrentFilesDialogProps) {
+  const ref = useDialogA11y(() => onPick(null));
   const [ticked, setTicked] = useState<ReadonlySet<number>>(
     () => new Set(files.map((_, index) => index)),
   );
@@ -37,7 +39,7 @@ export function TorrentFilesDialog({ name, files, onPick }: TorrentFilesDialogPr
 
   return (
     <div className="backdrop">
-      <div className="dialog torrent-files-dialog" role="dialog" aria-labelledby="torrent-files-title">
+      <div ref={ref} className="dialog torrent-files-dialog" role="dialog" aria-modal="true" aria-labelledby="torrent-files-title">
         <div className="dialog-head">
           <div>
             <h2 id="torrent-files-title">选择要下载的文件</h2>

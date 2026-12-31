@@ -19,7 +19,7 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
       {toasts.map((toast) => {
         const Icon = icons[toast.tone];
         return (
-          <div key={toast.id} className={`toast toast-${toast.tone}`}>
+          <div key={toast.id} role={toast.tone === "error" ? "alert" : "status"} className={`toast toast-${toast.tone}`}>
             <Icon size={18} />
             <span>{toast.message}</span>
             <button

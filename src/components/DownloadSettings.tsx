@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { FolderOpen, X } from 'lucide-react';
 import { toErrorMessage } from '../api/downloadClient';
+import { useDialogA11y } from '../hooks/useDialogA11y';
 import type { Preferences } from '../tasks';
 
 interface Props {
@@ -17,6 +18,7 @@ export function DownloadSettings({value, choose, save, close}: Props) {
   const [connections, setConnections] = useState(value.connections);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const ref = useDialogA11y<HTMLFormElement>(close, saving);
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (saving) return;
@@ -26,7 +28,7 @@ export function DownloadSettings({value, choose, save, close}: Props) {
     catch (e) { setError(toErrorMessage(e)); setSaving(false); }
   }
   return <div className="backdrop" onMouseDown={() => !saving && close()}>
-    <form role="dialog" aria-modal="true" aria-label="下载设置" className="dialog settings" onSubmit={submit} onMouseDown={e => e.stopPropagation()}>
+    <form ref={ref} role="dialog" aria-modal="true" aria-label="下载设置" className="dialog settings" onSubmit={submit} onMouseDown={e => e.stopPropagation()}>
       <div className="dialog-head"><div><h2>下载设置</h2><p>设置保存在本机，重启后继续使用</p></div>
         <button type="button" className="icon-button" aria-label="关闭" disabled={saving} onClick={close}><X size={18}/></button></div>
       <label>默认保存目录<div className="input-icon directory-input"><FolderOpen size={18}/>

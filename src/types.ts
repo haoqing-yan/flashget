@@ -32,6 +32,13 @@ export interface DownloadTask {
   peersSeen: number;
   status: TaskStatus;
   error?: string;
+  error_kind?: string;
+  /** Unix milliseconds, assigned by the backend; used for stable ordering. */
+  created_at?: number;
+  /** camelCase alias emitted by serde(rename_all = "camelCase"). */
+  createdAt?: number;
+  /** Frontend-only fixed completion timestamp derived from the smoothed ETA. */
+  completionAt?: number | null;
 }
 
 export type ProgressPayload = DownloadTask;
@@ -41,6 +48,9 @@ export interface TargetProbe {
   fileName: string;
   exists: boolean;
   suggestedName: string;
+  /** Optional HEAD content-length exposed by the backend for pre-check display. */
+  totalSize?: number | null;
+  size?: number | null;
 }
 
 export interface TorrentFile {

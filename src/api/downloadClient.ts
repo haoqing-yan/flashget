@@ -29,6 +29,7 @@ export interface DownloadClient {
   configure(max: number, kib: number): Promise<void>;
   prioritize(id: string): Promise<void>;
   openTarget(id: string, folder: boolean): Promise<void>;
+  openLogFile(): Promise<void>;
   createDownload(args: {
     probeId: string;
     connections: number;
@@ -57,6 +58,7 @@ export interface DownloadClient {
   onShutdownScheduled(handler: (seconds: number) => void): Promise<UnlistenFn>;
   onShutdownError(handler: (message: string) => void): Promise<UnlistenFn>;
   onFirewallWarning(handler: (message: string) => void): Promise<UnlistenFn>;
+  onLaunchArgs(handler: (args: string[]) => void): Promise<UnlistenFn>;
 }
 
 export const downloadClient: DownloadClient = {
@@ -64,6 +66,7 @@ export const downloadClient: DownloadClient = {
   configure: (max, kib) => invoke("configure_downloads", { max, kib }),
   prioritize: id => invoke("prioritize_download", { id }),
   openTarget: (id, folder) => invoke("open_task_target", { id, folder }),
+  openLogFile: () => invoke("open_log_file"),
   createDownload: (args) => invoke<DownloadTask>("create_download", args),
   probeTarget: (url, destination) =>
     invoke<TargetProbe>("probe_target", { url, destination }),
@@ -90,4 +93,6 @@ export const downloadClient: DownloadClient = {
     listen<string>("shutdown-error", ({ payload }) => handler(payload)),
   onFirewallWarning: (handler) =>
     listen<string>("firewall-warning", ({ payload }) => handler(payload)),
+  onLaunchArgs: (handler) =>
+    listen<string[]>("launch-args", ({ payload }) => handler(payload)),
 };

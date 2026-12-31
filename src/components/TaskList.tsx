@@ -2,14 +2,14 @@ import { Download, Plus } from "lucide-react";
 import type { DownloadTask } from "../types";
 import type { TaskFilter } from "../tasks";
 import { statusText } from "../format";
-import { TaskRow } from "./TaskRow";
+import { TaskRow, type TaskAction } from "./TaskRow";
 
 interface TaskListProps {
   tasks: DownloadTask[];
   taskFilter: TaskFilter;
   query: string;
   busy: boolean;
-  onAction: (task: DownloadTask, action: 'open' | 'folder' | 'copy' | 'prioritize') => void;
+  onAction: (task: DownloadTask, action: TaskAction) => void;
   onControl: (id: string, action: "pause" | "resume") => void;
   onDelete: (task: DownloadTask) => void;
   onAddFirst: () => void;
